@@ -1,0 +1,5 @@
+pub mod error;
+pub mod paths;
+
+pub use error::CoreError;
+pub use paths::{Platform, VaultyPaths};
