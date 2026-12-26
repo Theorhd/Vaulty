@@ -36,6 +36,7 @@ use crate::cli::{
     EditServerArgs, ImportArgs, ProfileCommands, SecretCommands, SecretKindArg, SecretSetArgs,
 };
 use crate::daemon::{run_daemon_until_signal, SecretsListResponse, UserSecretMetadata};
+use crate::doctor::{format_doctor_report, run_doctor, DoctorFailed};
 use crate::ipc_transport::{parse_ndjson_line, read_ndjson_line, IpcClient};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -89,7 +90,7 @@ pub async fn dispatch(
 
         Commands::Approve(args) => handle_approve(paths, args, json_output).await,
 
-        Commands::Doctor => handle_doctor(json_output),
+        Commands::Doctor => handle_doctor(paths, json_output).await,
     }
 }
 
@@ -1691,19 +1692,20 @@ async fn handle_approve(
 }
 
 // ---------------------------------------------------------------------------
-// Doctor stub (replaced in Task 5.2)
+// Doctor
 // ---------------------------------------------------------------------------
 
-fn handle_doctor(json_output: bool) -> anyhow::Result<()> {
+async fn handle_doctor(paths: &VaultyPaths, json_output: bool) -> anyhow::Result<()> {
+    let report = run_doctor(paths).await;
     if json_output {
-        print_json(&serde_json::json!({
-            "status": "stub",
-            "message": "vaulty doctor checks will be implemented in Task 5.2"
-        }))
+        print_json(&report)?;
     } else {
-        println!("vaulty doctor checks are not implemented yet (scheduled for Task 5.2).");
-        Ok(())
+        print!("{}", format_doctor_report(&report));
     }
+    if !report.healthy {
+        return Err(DoctorFailed.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

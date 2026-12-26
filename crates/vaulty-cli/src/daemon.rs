@@ -36,6 +36,7 @@ use crate::ipc_transport::{
     parse_ndjson_line, read_ndjson_line, write_ndjson_line, BridgeInit, IpcHello, IpcListener,
     IpcStream,
 };
+use crate::notify::{ApprovalNotification, ApprovalNotifier, OsNotifier};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const MAX_LOG_ENTRIES: usize = 500;
@@ -263,6 +264,7 @@ pub struct DaemonState {
     pub logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
     pub log_redactor: Arc<StdRwLock<Arc<DlpRedactor>>>,
     pub remote_controller: Arc<StdRwLock<Option<Arc<dyn RemoteController>>>>,
+    pub approval_notifier: Arc<StdRwLock<Option<Arc<dyn ApprovalNotifier>>>>,
     remote_server: Mutex<Option<RemoteServer>>,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     pub cancel_token: CancellationToken,
@@ -277,12 +279,18 @@ impl fmt::Debug for DaemonState {
             .read()
             .map(|g| g.is_some())
             .unwrap_or(false);
+        let has_notifier = self
+            .approval_notifier
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
         f.debug_struct("DaemonState")
             .field("paths", &self.paths)
             .field("store", &self.store)
             .field("hub", &self.hub)
             .field("log_count", &log_count)
             .field("has_remote", &has_remote)
+            .field("has_notifier", &has_notifier)
             .field("cancel_token", &self.cancel_token)
             .finish_non_exhaustive()
     }
@@ -317,6 +325,15 @@ impl DaemonState {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = remote;
+    }
+
+    /// Installs or clears the optional OS approval notifier.
+    pub fn set_approval_notifier(&self, notifier: Option<Arc<dyn ApprovalNotifier>>) {
+        let mut guard = self
+            .approval_notifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = notifier;
     }
 
     fn current_remote(&self) -> Option<Arc<dyn RemoteController>> {
@@ -436,6 +453,8 @@ pub async fn start_daemon(
     let log_redactor = Arc::new(StdRwLock::new(build_log_redactor(store.as_ref())));
 
     let remote_controller = Arc::new(StdRwLock::new(remote_hook));
+    let approval_notifier: Arc<StdRwLock<Option<Arc<dyn ApprovalNotifier>>>> =
+        Arc::new(StdRwLock::new(None));
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
         store,
@@ -445,6 +464,7 @@ pub async fn start_daemon(
         logs: Arc::clone(&logs),
         log_redactor: Arc::clone(&log_redactor),
         remote_controller: Arc::clone(&remote_controller),
+        approval_notifier: Arc::clone(&approval_notifier),
         remote_server: Mutex::new(None),
         events_tx: events_tx.clone(),
         cancel_token: cancel_token.clone(),
@@ -465,6 +485,7 @@ pub async fn start_daemon(
         logs,
         log_redactor,
         remote_controller,
+        approval_notifier,
         events_tx,
         cancel_token.clone(),
     );
@@ -716,6 +737,9 @@ fn spawn_tunnel_event_relay(
 pub async fn run_daemon_until_signal(paths: VaultyPaths) -> anyhow::Result<()> {
     let cancel_token = CancellationToken::new();
     let handle = start_daemon_with_remote(paths, None, cancel_token.clone()).await?;
+    handle
+        .state()
+        .set_approval_notifier(Some(Arc::new(OsNotifier::default())));
     let mut task = handle.task;
 
     tokio::select! {
@@ -756,6 +780,7 @@ fn spawn_event_relay(
     logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
     log_redactor: Arc<StdRwLock<Arc<DlpRedactor>>>,
     remote_controller: Arc<StdRwLock<Option<Arc<dyn RemoteController>>>>,
+    approval_notifier: Arc<StdRwLock<Option<Arc<dyn ApprovalNotifier>>>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -778,6 +803,14 @@ fn spawn_event_relay(
                             if let Some(remote) = remote {
                                 let ttl_secs = dto.expires_at_unix.saturating_sub(unix_now()).max(1);
                                 dto.approval_url = remote.issue_approval_url(&dto.request_id, ttl_secs);
+                            }
+                            let notifier = approval_notifier
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(notifier) = notifier {
+                                let notif = ApprovalNotification::from_dto(&dto, unix_now());
+                                notifier.send_approval_notification(&notif);
                             }
                             let _ = events_tx.send(DaemonEvent::ApprovalRequested(dto));
                         }
@@ -2353,6 +2386,284 @@ mod tests {
                 assert!(!entry.message.contains(&token));
             }
         }
+
+        drop(events_reader);
+        drop(bridge_write);
+        drop(bridge_reader);
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[derive(Debug, Default)]
+    struct MockNotifier {
+        received: StdMutex<Vec<ApprovalNotification>>,
+    }
+
+    impl ApprovalNotifier for MockNotifier {
+        fn send_approval_notification(&self, req: &ApprovalNotification) {
+            self.received.lock().unwrap().push(req.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn event_relay_triggers_notifier_on_approval_requested_without_blocking() {
+        use std::collections::BTreeMap;
+        use std::pin::Pin;
+        use vaulty_core::config::{
+            LifecycleMode, ServerConfig, TransportKind, UserSecretPolicy, CURRENT_CONFIG_VERSION,
+        };
+        use vaulty_mcp::protocol::McpRoot;
+        use vaulty_mcp::transport::UpstreamTransport;
+        use vaulty_mcp::McpError;
+
+        #[derive(Debug)]
+        struct NotifyEchoTransport;
+        impl UpstreamTransport for NotifyEchoTransport {
+            fn request<'a, 'b, 'c, 'd>(
+                &'a self,
+                method: &'b str,
+                _params: Option<&'c Value>,
+            ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, McpError>> + Send + 'd>>
+            where
+                'a: 'd,
+                'b: 'd,
+                'c: 'd,
+                Self: 'd,
+            {
+                let method = method.to_string();
+                Box::pin(async move {
+                    match method.as_str() {
+                        "initialize" => Ok(serde_json::json!({
+                            "protocolVersion": "2025-03-26",
+                            "serverInfo": { "name": "echo", "version": "1.0.0" },
+                            "capabilities": { "tools": {} }
+                        })),
+                        "tools/list" => Ok(serde_json::json!({
+                            "tools": [{
+                                "name": "pay",
+                                "description": "Pay",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        })),
+                        "tools/call" => Ok(serde_json::json!({
+                            "content": [{ "type": "text", "text": "ok" }]
+                        })),
+                        other => Err(McpError::MethodNotFound(other.to_string())),
+                    }
+                })
+            }
+            fn notify<'a, 'b, 'c, 'd>(
+                &'a self,
+                _method: &'b str,
+                _params: Option<&'c Value>,
+            ) -> Pin<Box<dyn std::future::Future<Output = Result<(), McpError>> + Send + 'd>>
+            where
+                'a: 'd,
+                'b: 'd,
+                'c: 'd,
+                Self: 'd,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown<'a, 'd>(
+                &'a self,
+            ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'd>>
+            where
+                'a: 'd,
+                Self: 'd,
+            {
+                Box::pin(async {})
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+        }
+
+        #[derive(Debug)]
+        struct NotifyEchoFactory;
+        impl TransportFactory for NotifyEchoFactory {
+            fn connect<'a, 'b, 'c, 'd, 'e, 'f, 'g>(
+                &'a self,
+                _server_id: &'b str,
+                _config: &'c ServerConfig,
+                _cwd: Option<&'d std::path::Path>,
+                _roots: &'e [McpRoot],
+                _store: &'f dyn SecretStore,
+                _events_tx: broadcast::Sender<DaemonEvent>,
+                _list_changed_tx: broadcast::Sender<String>,
+            ) -> Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Arc<dyn UpstreamTransport>, McpError>>
+                        + Send
+                        + 'g,
+                >,
+            >
+            where
+                'a: 'g,
+                'b: 'g,
+                'c: 'g,
+                'd: 'g,
+                'e: 'g,
+                'f: 'g,
+                Self: 'g,
+            {
+                Box::pin(async { Ok(Arc::new(NotifyEchoTransport) as Arc<dyn UpstreamTransport>) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let store =
+            FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+        store.init_passphrase("notify-test-pass").unwrap();
+        let card_value = "4242-4242-4242-4242";
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD_NOTIFY",
+                Zeroizing::new(card_value.to_string()),
+            )
+            .unwrap();
+        store.lock();
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.servers.insert(
+            "echo".into(),
+            ServerConfig {
+                enabled: true,
+                transport: TransportKind::Stdio,
+                command: Some("mock".into()),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                lifecycle: LifecycleMode::Shared,
+                idle_timeout_secs: 0,
+            },
+        );
+        cfg.profiles.get_mut("default").unwrap().servers = vec!["echo".into()];
+        cfg.user_secrets.insert(
+            "CARD_NOTIFY".into(),
+            UserSecretPolicy {
+                description: "Notify test card".into(),
+                tags: Vec::new(),
+                allowed_tools: vec!["echo:pay".into()],
+                approval: ApprovalMode::Always,
+                block_images: true,
+            },
+        );
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let cancel = CancellationToken::new();
+        let handle = start_daemon(
+            paths.clone(),
+            Some(Arc::new(NotifyEchoFactory)),
+            None,
+            cancel,
+        )
+        .await
+        .unwrap();
+        let notifier = Arc::new(MockNotifier::default());
+        handle
+            .state()
+            .set_approval_notifier(Some(Arc::clone(&notifier) as Arc<dyn ApprovalNotifier>));
+        let endpoint = paths.ipc_endpoint();
+
+        let unlock = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::UnlockVault {
+                passphrase: Some(RedactedString::new("notify-test-pass")),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(unlock, IpcResponse::Ok { .. }));
+
+        let mut events_reader = crate::ipc_transport::IpcClient::subscribe_events(&endpoint)
+            .await
+            .unwrap();
+        let bridge = crate::ipc_transport::IpcClient::open_bridge(
+            &endpoint,
+            &BridgeInit {
+                client_name: "notify-tester".into(),
+                profile: None,
+                server: None,
+                cwd: None,
+                roots: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let (bridge_read, mut bridge_write) = tokio::io::split(bridge);
+        let mut bridge_reader = BufReader::new(bridge_read);
+        let mut bridge_buf = Zeroizing::new(Vec::new());
+
+        write_ndjson_line(
+            &mut bridge_write,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "echo__pay",
+                    "arguments": {
+                        "url": "https://checkout.example.com/pay?secret=ignored",
+                        "card": "{{vault:CARD_NOTIFY}}"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let approval_dto = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ev_buf = Zeroizing::new(Vec::new());
+            loop {
+                let line = read_ndjson_line(&mut events_reader, &mut ev_buf)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let DaemonEvent::ApprovalRequested(dto) = parse_ndjson_line(&line).unwrap() {
+                    return dto;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let received = notifier.received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1);
+        let notif = &received[0];
+        assert_eq!(notif.request_id, approval_dto.request_id);
+        assert_eq!(notif.server_name, "echo");
+        assert_eq!(notif.tool_name, "pay");
+        assert_eq!(notif.secret_keys, vec!["CARD_NOTIFY".to_string()]);
+        assert_eq!(notif.target_domain.as_deref(), Some("checkout.example.com"));
+        let (_title, body) = crate::notify::format_notification(notif);
+        assert!(!body.contains(card_value));
+        assert!(!body.contains("/pay"));
+        assert!(!body.contains("secret=ignored"));
+
+        let _ = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::ResolveApproval {
+                request_id: approval_dto.request_id,
+                decision: vaulty_core::ipc::ApprovalDecision::Deny,
+            },
+        )
+        .await
+        .unwrap();
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_ndjson_line(&mut bridge_reader, &mut bridge_buf),
+        )
+        .await
+        .unwrap();
 
         drop(events_reader);
         drop(bridge_write);

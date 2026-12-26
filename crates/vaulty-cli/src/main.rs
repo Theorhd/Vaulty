@@ -1,9 +1,11 @@
 use std::io;
+use std::process::ExitCode;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use vaulty_cli::cli::{Cli, Commands};
 use vaulty_cli::commands::dispatch;
+use vaulty_cli::doctor::DoctorFailed;
 use vaulty_core::VaultyPaths;
 
 fn init_tracing(default_filter: &str) {
@@ -15,8 +17,7 @@ fn init_tracing(default_filter: &str) {
         .try_init();
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let paths = VaultyPaths::resolve()?;
 
@@ -40,4 +41,16 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.is::<DoctorFailed>() => ExitCode::from(1),
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::from(1)
+        }
+    }
 }
