@@ -394,10 +394,15 @@ impl Config {
         }
 
         for (key, policy) in &self.user_secrets {
-            if key.trim().is_empty() {
-                return Err(CoreError::ConfigValidation(
-                    "user_secrets key must not be empty".into(),
-                ));
+            if key.trim().is_empty()
+                || key.contains('{')
+                || key.contains('}')
+                || key.contains(':')
+                || key.chars().any(char::is_whitespace)
+            {
+                return Err(CoreError::ConfigValidation(format!(
+                    "user_secrets key '{key}' must be non-empty and cannot contain '{{', '}}', ':', or whitespace"
+                )));
             }
             for rule in &policy.allowed_tools {
                 if !is_valid_canonical_rule(rule) {
@@ -651,6 +656,19 @@ transport = "http"
             assert!(
                 matches!(cfg.validate(), Err(CoreError::ConfigValidation(_))),
                 "expected profile name {name:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_user_secret_key_delimiters() {
+        for key in ["", "   ", "a{b", "a}b", "a:b", "bad key", "bad\tkey"] {
+            let mut cfg = Config::default();
+            cfg.user_secrets
+                .insert(key.to_string(), UserSecretPolicy::default());
+            assert!(
+                matches!(cfg.validate(), Err(CoreError::ConfigValidation(_))),
+                "expected user_secrets key {key:?} to be rejected"
             );
         }
     }
