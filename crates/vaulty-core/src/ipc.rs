@@ -1,5 +1,45 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use zeroize::Zeroizing;
+
+/// Zeroizing secret string whose `Debug` output is always `[REDACTED]` and
+/// which never implements `Display`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedString(Zeroizing<String>);
+
+impl RedactedString {
+    /// Wraps a secret string so it is zeroized on drop and redacted in `Debug`.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    /// Exposes the underlying secret string slice for controlled internal use.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for RedactedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Serialize for RedactedString {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_str().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(Zeroizing::new(String::deserialize(deserializer)?)))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -30,7 +70,7 @@ pub enum IpcRequest {
     },
     LockVault,
     UnlockVault {
-        passphrase: Option<String>,
+        passphrase: Option<RedactedString>,
     },
     SubscribeEvents,
     Shutdown,
@@ -86,7 +126,7 @@ pub struct DaemonStatusSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingSessionDto {
-    pub pin: String,
+    pub pin: RedactedString,
     pub public_mcp_url: Option<String>,
     pub profile: String,
     pub expires_at_unix: u64,
@@ -196,7 +236,7 @@ mod tests {
     #[test]
     fn ipc_response_roundtrips_ok_and_error() {
         let ok = IpcResponse::ok(&PairingSessionDto {
-            pin: "482913".into(),
+            pin: RedactedString::new("482913"),
             public_mcp_url: Some("https://box.ts.net/p/cloud-safe/mcp".into()),
             profile: "cloud-safe".into(),
             expires_at_unix: 1_800_000_300,
@@ -210,6 +250,43 @@ mod tests {
         let raw_err = serde_json::to_string(&err).unwrap();
         let parsed_err: IpcResponse = serde_json::from_str(&raw_err).unwrap();
         assert_eq!(err, parsed_err);
+    }
+
+    #[test]
+    fn redacted_string_preserves_wire_json_and_redacts_debug() {
+        let req_some = IpcRequest::UnlockVault {
+            passphrase: Some(RedactedString::new("super-secret-passphrase")),
+        };
+        let wire_some = serde_json::to_string(&req_some).unwrap();
+        assert!(!wire_some.contains('\n'));
+        assert!(wire_some.contains(r#""passphrase":"super-secret-passphrase""#));
+        let decoded_some: IpcRequest = serde_json::from_str(&wire_some).unwrap();
+        assert_eq!(req_some, decoded_some);
+
+        let debug_some = format!("{req_some:?}");
+        assert!(!debug_some.contains("super-secret-passphrase"));
+        assert!(debug_some.contains("[REDACTED]"));
+
+        let req_none = IpcRequest::UnlockVault { passphrase: None };
+        let wire_none = serde_json::to_string(&req_none).unwrap();
+        let decoded_none: IpcRequest = serde_json::from_str(&wire_none).unwrap();
+        assert_eq!(req_none, decoded_none);
+
+        let pairing = PairingSessionDto {
+            pin: RedactedString::new("482913"),
+            public_mcp_url: Some("https://box.ts.net/p/cloud-safe/mcp".into()),
+            profile: "cloud-safe".into(),
+            expires_at_unix: 1_800_000_300,
+        };
+        let pairing_wire = serde_json::to_string(&pairing).unwrap();
+        assert!(pairing_wire.contains(r#""pin":"482913""#));
+        let decoded_pairing: PairingSessionDto = serde_json::from_str(&pairing_wire).unwrap();
+        assert_eq!(pairing, decoded_pairing);
+        assert_eq!(decoded_pairing.pin.expose(), "482913");
+
+        let debug_pairing = format!("{pairing:?}");
+        assert!(!debug_pairing.contains("482913"));
+        assert!(debug_pairing.contains("[REDACTED]"));
     }
 
     #[test]
