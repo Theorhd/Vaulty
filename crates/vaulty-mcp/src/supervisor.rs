@@ -12,12 +12,12 @@ use tokio::time::Instant;
 use vaulty_core::config::{Config, LifecycleMode, ServerConfig};
 use vaulty_core::ipc::{DaemonEvent, ServerRuntimeState, ServerStatusSnapshot};
 use vaulty_vault::SecretStore;
-use zeroize::Zeroize;
 
 use crate::error::RPC_ERR_METHOD_NOT_FOUND;
 use crate::protocol::{
     McpRoot, PromptDefinition, ResourceDefinition, ToolDefinition, MCP_PROTOCOL_VERSION,
 };
+use crate::secret_proxy::ZeroizingJson;
 use crate::transport::{TransportFactory, UpstreamTransport};
 use crate::McpError;
 
@@ -133,37 +133,6 @@ impl ServerHealthState {
             tool_count: self.tool_count,
             avg_latency_ms: self.avg_latency_ms(),
             last_error: self.last_error.clone(),
-        }
-    }
-}
-
-struct ZeroizingValue(Value);
-
-impl ZeroizingValue {
-    fn as_value(&self) -> &Value {
-        &self.0
-    }
-}
-
-impl Drop for ZeroizingValue {
-    fn drop(&mut self) {
-        zeroize_json_strings(&mut self.0);
-    }
-}
-
-fn zeroize_json_strings(value: &mut Value) {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-        Value::String(s) => s.zeroize(),
-        Value::Array(items) => {
-            for item in items {
-                zeroize_json_strings(item);
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                zeroize_json_strings(v);
-            }
         }
     }
 }
@@ -488,8 +457,8 @@ impl UpstreamSupervisor {
             }
         };
         if let Some(inst) = removed {
-            inst.transport.shutdown().await;
             self.record_crash(server_id, enabled, reason);
+            inst.transport.shutdown().await;
         }
     }
 
@@ -608,12 +577,12 @@ impl UpstreamSupervisor {
         };
 
         if let Some(dead) = dead_instance {
-            dead.transport.shutdown().await;
             self.record_crash(
                 server_id,
                 server_cfg.enabled,
                 "upstream transport exited unexpectedly".to_string(),
             );
+            dead.transport.shutdown().await;
             self.check_circuit_breaker(server_id)?;
         }
 
@@ -810,7 +779,7 @@ impl UpstreamSupervisor {
             arguments,
         })
         .map_err(|e| McpError::Protocol(format!("failed to serialize tools/call params: {e}")))?;
-        let params = ZeroizingValue(params_val);
+        let params = ZeroizingJson::new(params_val);
         self.execute_rpc(
             config,
             server_id,
@@ -851,7 +820,7 @@ impl UpstreamSupervisor {
             serde_json::to_value(GetPromptRequestParams { name, arguments }).map_err(|e| {
                 McpError::Protocol(format!("failed to serialize prompts/get params: {e}"))
             })?;
-        let params = ZeroizingValue(params_val);
+        let params = ZeroizingJson::new(params_val);
         self.execute_rpc(
             config,
             server_id,
@@ -983,6 +952,7 @@ mod tests {
 
     use async_trait::async_trait;
     use serde_json::json;
+    use tokio::sync::Notify;
     use vaulty_core::config::TransportKind;
     use vaulty_vault::InMemorySecretStore;
 
@@ -1003,6 +973,8 @@ mod tests {
         call_delay: Duration,
         call_fail_with: Option<String>,
         fail_initialize: Option<String>,
+        shutdown_started: Option<Arc<Notify>>,
+        shutdown_release: Option<Arc<Notify>>,
     }
 
     impl Default for FakeTransportBehavior {
@@ -1018,6 +990,8 @@ mod tests {
                 call_delay: Duration::ZERO,
                 call_fail_with: None,
                 fail_initialize: None,
+                shutdown_started: None,
+                shutdown_release: None,
             }
         }
     }
@@ -1038,6 +1012,8 @@ mod tests {
         call_delay: Duration,
         call_fail_with: Option<String>,
         fail_initialize: Option<String>,
+        shutdown_started: Option<Arc<Notify>>,
+        shutdown_release: Option<Arc<Notify>>,
     }
 
     impl FakeTransport {
@@ -1071,6 +1047,8 @@ mod tests {
                 call_delay: behavior.call_delay,
                 call_fail_with: behavior.call_fail_with,
                 fail_initialize: behavior.fail_initialize,
+                shutdown_started: behavior.shutdown_started,
+                shutdown_release: behavior.shutdown_release,
             }
         }
 
@@ -1159,6 +1137,12 @@ mod tests {
         async fn shutdown(&self) {
             self.alive.store(false, Ordering::SeqCst);
             self.shutdown_called.store(true, Ordering::SeqCst);
+            if let Some(started) = &self.shutdown_started {
+                started.notify_one();
+            }
+            if let Some(release) = &self.shutdown_release {
+                release.notified().await;
+            }
         }
 
         fn is_alive(&self) -> bool {
@@ -1702,5 +1686,110 @@ mod tests {
         assert!(factory.spawned("svc")[1]
             .shutdown_called
             .load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn evict_records_crash_and_circuit_breaker_before_awaiting_shutdown() {
+        let factory = Arc::new(FakeTransportFactory::new());
+        let first_shutdown_started = Arc::new(Notify::new());
+        let first_shutdown_release = Arc::new(Notify::new());
+        factory.push_outcome(
+            "svc",
+            ConnectOutcome::Ok(Box::new(FakeTransportBehavior {
+                call_fail_with: Some("crash 1".to_string()),
+                shutdown_started: Some(Arc::clone(&first_shutdown_started)),
+                shutdown_release: Some(Arc::clone(&first_shutdown_release)),
+                ..Default::default()
+            })),
+        );
+        factory.push_outcome("svc", ConnectOutcome::Err("crash 2".to_string()));
+        factory.push_outcome("svc", ConnectOutcome::Err("crash 3".to_string()));
+        factory.push_outcome("svc", ConnectOutcome::Err("crash 4".to_string()));
+
+        let fifth_shutdown_started = Arc::new(Notify::new());
+        let fifth_shutdown_release = Arc::new(Notify::new());
+        factory.push_outcome(
+            "svc",
+            ConnectOutcome::Ok(Box::new(FakeTransportBehavior {
+                call_fail_with: Some("crash 5".to_string()),
+                shutdown_started: Some(Arc::clone(&fifth_shutdown_started)),
+                shutdown_release: Some(Arc::clone(&fifth_shutdown_release)),
+                ..Default::default()
+            })),
+        );
+        factory.push_outcome("svc", ConnectOutcome::Ok(Box::default()));
+
+        let (supervisor, _events_rx, _lc_rx) = make_supervisor(Arc::clone(&factory));
+        let supervisor = Arc::new(supervisor.with_backoff_override(Duration::from_millis(60)));
+        let config = Arc::new(config_with_servers(vec![(
+            "svc",
+            server_config(LifecycleMode::Shared, 300),
+        )]));
+
+        supervisor.ensure_ready(&config, "svc", "s1").await.unwrap();
+
+        let sup_call1 = Arc::clone(&supervisor);
+        let cfg_call1 = Arc::clone(&config);
+        let call1_task = tokio::spawn(async move {
+            sup_call1
+                .call_tool(&cfg_call1, "svc", "s1", "ping_tool", &json!({}))
+                .await
+        });
+
+        first_shutdown_started.notified().await;
+        assert_eq!(
+            supervisor.status_snapshots(&config)[0].state,
+            ServerRuntimeState::Degraded
+        );
+
+        let backoff_check_start = Instant::now();
+        let err2 = supervisor
+            .ensure_ready(&config, "svc", "s2")
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, McpError::UpstreamUnavailable { .. }));
+        assert!(backoff_check_start.elapsed() >= Duration::from_millis(45));
+
+        first_shutdown_release.notify_one();
+        assert!(call1_task.await.unwrap().is_err());
+
+        for _ in 0..2 {
+            assert!(supervisor.ensure_ready(&config, "svc", "s1").await.is_err());
+        }
+        assert_eq!(factory.connect_count("svc"), 4);
+
+        supervisor.ensure_ready(&config, "svc", "s1").await.unwrap();
+        assert_eq!(factory.connect_count("svc"), 5);
+
+        let sup_call5 = Arc::clone(&supervisor);
+        let cfg_call5 = Arc::clone(&config);
+        let call5_task = tokio::spawn(async move {
+            sup_call5
+                .call_tool(&cfg_call5, "svc", "s1", "ping_tool", &json!({}))
+                .await
+        });
+
+        fifth_shutdown_started.notified().await;
+        assert_eq!(
+            supervisor.status_snapshots(&config)[0].state,
+            ServerRuntimeState::Failed
+        );
+
+        let concurrent_err = supervisor
+            .ensure_ready(&config, "svc", "s2")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            concurrent_err,
+            McpError::UpstreamUnavailable { .. }
+        ));
+        assert_eq!(factory.connect_count("svc"), 5);
+        assert_eq!(
+            supervisor.status_snapshots(&config)[0].state,
+            ServerRuntimeState::Failed
+        );
+
+        fifth_shutdown_release.notify_one();
+        assert!(call5_task.await.unwrap().is_err());
     }
 }
