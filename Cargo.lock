@@ -2481,6 +2481,7 @@ dependencies = [
  "vaulty-clients",
  "vaulty-core",
  "vaulty-mcp",
+ "vaulty-remote",
  "vaulty-vault",
  "zeroize",
 ]
@@ -2536,6 +2537,7 @@ dependencies = [
 name = "vaulty-remote"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",

@@ -239,6 +239,14 @@ impl LocalApprovalTokens {
             .and_then(|key| entries.remove(&key))
             .map(|entry| entry.request_id)
     }
+
+    /// Removes all unused approval tokens associated with `request_id`.
+    pub fn remove_by_request_id(&self, request_id: &str) -> usize {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let before = entries.len();
+        entries.retain(|_, entry| entry.request_id != request_id);
+        before.saturating_sub(entries.len())
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +329,12 @@ mod tests {
         let expired = tokens.issue("req-expired", 0);
         assert!(tokens.peek(&expired).is_none());
         assert!(tokens.consume(&expired).is_none());
+
+        let tok_a = tokens.issue("req-cancel", 300);
+        let tok_b = tokens.issue("req-keep", 300);
+        assert_eq!(tokens.remove_by_request_id("req-cancel"), 1);
+        assert!(tokens.peek(&tok_a).is_none());
+        assert_eq!(tokens.peek(&tok_b).as_deref(), Some("req-keep"));
     }
 
     #[test]

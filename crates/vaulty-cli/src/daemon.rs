@@ -22,6 +22,11 @@ use vaulty_mcp::protocol::{JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcRespo
 use vaulty_mcp::secret_proxy::{AuditRecord, JsonlAuditSink};
 use vaulty_mcp::transport::{DefaultTransportFactory, TransportFactory};
 use vaulty_mcp::{ClientSessionContext, ExposureView, McpHub, RPC_ERR_INVALID_REQUEST};
+use vaulty_remote::tunnel::build_tunnel_driver;
+use vaulty_remote::{
+    approval_url, LocalApprovalTokens, OAuthService, PairingManager, RemoteError, RemoteServer,
+    RemoteServerConfig, StateStore,
+};
 use vaulty_vault::envelope::KdfMode;
 use vaulty_vault::keyring_backend::OsKeyringMasterKey;
 use vaulty_vault::{FileVaultStore, SecretNamespace, SecretStore, VaultError};
@@ -47,6 +52,131 @@ pub trait RemoteController: Send + Sync + fmt::Debug {
     fn start_pairing(&self, profile: &str, ttl_secs: u64) -> Result<PairingSessionDto, String>;
     fn list_cloud_clients(&self) -> Vec<CloudClientSummary>;
     fn revoke_cloud_client(&self, client_id: &str) -> Result<bool, String>;
+    fn issue_approval_url(&self, _request_id: &str, _ttl_secs: u64) -> Option<String> {
+        None
+    }
+    fn revoke_approval_tokens(&self, _request_id: &str) {}
+    fn update_default_cloud_profile(&self, _profile: &str) {}
+    fn local_http_bind(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Concrete [`RemoteController`] backed by a live [`RemoteServer`] and persistent [`StateStore`].
+pub struct DaemonRemoteController {
+    driver_name: String,
+    tunnel_active: bool,
+    tunnel_profile: StdRwLock<String>,
+    tunnel_last_error: Option<String>,
+    local_http_bind: String,
+    local_base_url: String,
+    public_url: Option<String>,
+    state_store: Arc<StateStore>,
+    pairing: Arc<PairingManager>,
+    approval_tokens: Arc<LocalApprovalTokens>,
+    oauth: Arc<OAuthService>,
+    hub: Arc<McpHub>,
+}
+
+impl fmt::Debug for DaemonRemoteController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonRemoteController")
+            .field("driver_name", &self.driver_name)
+            .field("tunnel_active", &self.tunnel_active)
+            .field(
+                "tunnel_profile",
+                &self
+                    .tunnel_profile
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_str(),
+            )
+            .field("tunnel_last_error", &self.tunnel_last_error)
+            .field("local_http_bind", &self.local_http_bind)
+            .field("public_url", &self.public_url)
+            .field("state_store", &self.state_store)
+            .field("pairing", &self.pairing)
+            .field("approval_tokens", &self.approval_tokens)
+            .finish()
+    }
+}
+
+impl RemoteController for DaemonRemoteController {
+    fn tunnel_status(&self) -> TunnelStatusSnapshot {
+        let profile = self
+            .tunnel_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        TunnelStatusSnapshot {
+            active: self.tunnel_active,
+            driver: self.driver_name.clone(),
+            public_url: self.public_url.clone(),
+            profile,
+            last_error: self.tunnel_last_error.clone(),
+        }
+    }
+
+    fn start_pairing(&self, profile: &str, ttl_secs: u64) -> Result<PairingSessionDto, String> {
+        if !self.hub.has_profile(profile) {
+            return Err(format!("unknown profile '{profile}'"));
+        }
+        if ttl_secs == 0 {
+            return Err("pairing TTL must be greater than 0".to_string());
+        }
+        let public_mcp_url = self.public_url.as_deref().map(|base| {
+            let trimmed = base.trim_end_matches('/');
+            if profile == "default" {
+                format!("{trimmed}/mcp")
+            } else {
+                format!("{trimmed}/p/{profile}/mcp")
+            }
+        });
+        Ok(self
+            .pairing
+            .start_pairing(profile, public_mcp_url, ttl_secs))
+    }
+
+    fn list_cloud_clients(&self) -> Vec<CloudClientSummary> {
+        self.state_store.list_clients()
+    }
+
+    fn revoke_cloud_client(&self, client_id: &str) -> Result<bool, String> {
+        self.state_store
+            .revoke_client(client_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn issue_approval_url(&self, request_id: &str, ttl_secs: u64) -> Option<String> {
+        let token = self.approval_tokens.issue(request_id, ttl_secs);
+        Some(approval_url(&self.local_base_url, &token))
+    }
+
+    fn revoke_approval_tokens(&self, request_id: &str) {
+        let _ = self.approval_tokens.remove_by_request_id(request_id);
+    }
+
+    fn update_default_cloud_profile(&self, profile: &str) {
+        {
+            let mut guard = self
+                .tunnel_profile
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = profile.to_string();
+        }
+        {
+            let mut guard = self
+                .oauth
+                .default_cloud_profile
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = profile.to_string();
+        }
+    }
+
+    fn local_http_bind(&self) -> Option<String> {
+        Some(self.local_http_bind.clone())
+    }
 }
 
 /// Metadata for a user secret returned by `IpcRequest::ListSecrets` (never contains secret values).
@@ -79,6 +209,7 @@ pub struct DaemonState {
     pub logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
     pub log_redactor: Arc<StdRwLock<Arc<DlpRedactor>>>,
     pub remote_controller: Arc<StdRwLock<Option<Arc<dyn RemoteController>>>>,
+    remote_server: Mutex<Option<RemoteServer>>,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     pub cancel_token: CancellationToken,
     next_bridge_id: AtomicU64,
@@ -250,6 +381,7 @@ pub async fn start_daemon(
     let logs = Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)));
     let log_redactor = Arc::new(StdRwLock::new(build_log_redactor(store.as_ref())));
 
+    let remote_controller = Arc::new(StdRwLock::new(remote_hook));
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
         store,
@@ -258,7 +390,8 @@ pub async fn start_daemon(
         config_mutation_lock: Mutex::new(()),
         logs: Arc::clone(&logs),
         log_redactor: Arc::clone(&log_redactor),
-        remote_controller: Arc::new(StdRwLock::new(remote_hook)),
+        remote_controller: Arc::clone(&remote_controller),
+        remote_server: Mutex::new(None),
         events_tx: events_tx.clone(),
         cancel_token: cancel_token.clone(),
         next_bridge_id: AtomicU64::new(1),
@@ -277,6 +410,7 @@ pub async fn start_daemon(
         Arc::clone(&hub),
         logs,
         log_redactor,
+        remote_controller,
         events_tx,
         cancel_token.clone(),
     );
@@ -292,10 +426,175 @@ pub async fn start_daemon(
     Ok(DaemonHandle { state, task })
 }
 
+/// Starts the Vaulty daemon together with the loopback [`RemoteServer`], persistent OAuth
+/// [`StateStore`], [`PairingManager`], [`LocalApprovalTokens`], and optional configured tunnel.
+pub async fn start_daemon_with_remote(
+    paths: VaultyPaths,
+    transport_factory: Option<Arc<dyn TransportFactory>>,
+    cancel_token: CancellationToken,
+) -> anyhow::Result<DaemonHandle> {
+    let handle = start_daemon(paths, transport_factory, None, cancel_token).await?;
+    let cfg = handle.state.config.read().await.clone();
+
+    match start_remote_subsystem(
+        &handle.state.paths,
+        &cfg,
+        Arc::clone(&handle.state.store),
+        Arc::clone(&handle.state.hub),
+    )
+    .await
+    {
+        Ok((server, controller)) => {
+            let status = controller.tunnel_status();
+            handle.state.emit_log(
+                "info",
+                "remote",
+                format!("remote HTTP server listening on {}", server.local_addr()),
+            );
+            if let Some(ref err_msg) = status.last_error {
+                handle.state.emit_log(
+                    "warn",
+                    "tunnel",
+                    format!("tunnel '{}' inactive: {err_msg}", status.driver),
+                );
+            } else if status.active {
+                if let Some(ref url) = status.public_url {
+                    handle.state.emit_log(
+                        "info",
+                        "tunnel",
+                        format!("tunnel '{}' active at {url}", status.driver),
+                    );
+                }
+            }
+            {
+                let mut srv_guard = handle.state.remote_server.lock().await;
+                *srv_guard = Some(server);
+            }
+            handle
+                .state
+                .set_remote_controller(Some(controller as Arc<dyn RemoteController>));
+            let _ = handle
+                .state
+                .events_tx
+                .send(DaemonEvent::TunnelStateChanged(status));
+            Ok(handle)
+        }
+        Err(err) => {
+            let _ = handle.shutdown_and_wait().await;
+            Err(err)
+        }
+    }
+}
+
+async fn start_remote_subsystem(
+    paths: &VaultyPaths,
+    cfg: &Config,
+    store: Arc<FileVaultStore>,
+    hub: Arc<McpHub>,
+) -> anyhow::Result<(RemoteServer, Arc<DaemonRemoteController>)> {
+    let state_path = paths.state_file();
+    let state_store = Arc::new(
+        tokio::task::spawn_blocking(move || StateStore::new(state_path))
+            .await
+            .context("state store initialization task panicked")?
+            .context("failed to load OAuth state store")?,
+    );
+    let pairing = Arc::new(PairingManager::new());
+    let approval_tokens = Arc::new(LocalApprovalTokens::new());
+
+    let driver_name = tunnel_driver_name(cfg.tunnel.driver).to_string();
+    let mut tunnel_last_error: Option<String> = None;
+
+    let tunnel_driver =
+        match build_tunnel_driver(&cfg.tunnel, Arc::clone(&store) as Arc<dyn SecretStore>) {
+            Ok(driver) => driver,
+            Err(err) => {
+                tunnel_last_error = Some(err.to_string());
+                None
+            }
+        };
+
+    let vault_dyn = Arc::clone(&store) as Arc<dyn SecretStore>;
+    let server = match RemoteServer::start(
+        RemoteServerConfig {
+            listen_port: cfg.daemon.port,
+            default_cloud_profile: cfg.tunnel.profile.clone(),
+            public_url: None,
+            tunnel: tunnel_driver,
+        },
+        Arc::clone(&vault_dyn),
+        Arc::clone(&hub),
+        Arc::clone(&state_store),
+        Arc::clone(&pairing),
+        Arc::clone(&approval_tokens),
+    )
+    .await
+    {
+        Ok(srv) => srv,
+        Err(RemoteError::Tunnel(msg)) => {
+            tunnel_last_error = Some(msg);
+            RemoteServer::start(
+                RemoteServerConfig {
+                    listen_port: cfg.daemon.port,
+                    default_cloud_profile: cfg.tunnel.profile.clone(),
+                    public_url: None,
+                    tunnel: None,
+                },
+                vault_dyn,
+                Arc::clone(&hub),
+                Arc::clone(&state_store),
+                Arc::clone(&pairing),
+                Arc::clone(&approval_tokens),
+            )
+            .await
+            .context("failed to start loopback remote HTTP server")?
+        }
+        Err(RemoteError::Vault(err)) => {
+            tunnel_last_error = Some(err.to_string());
+            RemoteServer::start(
+                RemoteServerConfig {
+                    listen_port: cfg.daemon.port,
+                    default_cloud_profile: cfg.tunnel.profile.clone(),
+                    public_url: None,
+                    tunnel: None,
+                },
+                vault_dyn,
+                Arc::clone(&hub),
+                Arc::clone(&state_store),
+                Arc::clone(&pairing),
+                Arc::clone(&approval_tokens),
+            )
+            .await
+            .context("failed to start loopback remote HTTP server")?
+        }
+        Err(err) => {
+            return Err(anyhow::anyhow!("failed to start remote HTTP server: {err}"));
+        }
+    };
+
+    let tunnel_active = server.tunnel_driver_name().is_some();
+    let controller = Arc::new(DaemonRemoteController {
+        driver_name,
+        tunnel_active,
+        tunnel_profile: StdRwLock::new(cfg.tunnel.profile.clone()),
+        tunnel_last_error,
+        local_http_bind: server.local_addr().to_string(),
+        local_base_url: server.local_base_url(),
+        public_url: server.public_url().map(str::to_string),
+        state_store,
+        pairing,
+        approval_tokens,
+        oauth: Arc::clone(server.oauth_service()),
+        hub,
+    });
+
+    Ok((server, controller))
+}
+
 /// Runs the Vaulty daemon until Ctrl-C, SIGTERM, or an IPC `Shutdown` request.
 pub async fn run_daemon_until_signal(paths: VaultyPaths) -> anyhow::Result<()> {
     let cancel_token = CancellationToken::new();
-    let handle = start_daemon(paths, None, None, cancel_token.clone()).await?;
+    let handle = start_daemon_with_remote(paths, None, cancel_token.clone()).await?;
     let mut task = handle.task;
 
     tokio::select! {
@@ -335,6 +634,7 @@ fn spawn_event_relay(
     hub: Arc<McpHub>,
     logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
     log_redactor: Arc<StdRwLock<Arc<DlpRedactor>>>,
+    remote_controller: Arc<StdRwLock<Option<Arc<dyn RemoteController>>>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -348,6 +648,43 @@ fn spawn_event_relay(
                         Ok(DaemonEvent::Log(entry)) => {
                             let scrubbed = push_log_entry(&logs, &log_redactor, entry);
                             let _ = events_tx.send(DaemonEvent::Log(scrubbed));
+                        }
+                        Ok(DaemonEvent::ApprovalRequested(mut dto)) => {
+                            let remote = remote_controller
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(remote) = remote {
+                                let ttl_secs = dto.expires_at_unix.saturating_sub(unix_now()).max(1);
+                                dto.approval_url = remote.issue_approval_url(&dto.request_id, ttl_secs);
+                            }
+                            let _ = events_tx.send(DaemonEvent::ApprovalRequested(dto));
+                        }
+                        Ok(DaemonEvent::ApprovalResolved { request_id, decision }) => {
+                            let remote = remote_controller
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(remote) = remote {
+                                remote.revoke_approval_tokens(&request_id);
+                            }
+                            let _ = events_tx.send(DaemonEvent::ApprovalResolved {
+                                request_id,
+                                decision,
+                            });
+                        }
+                        Ok(DaemonEvent::ApprovalCancelled { request_id, reason }) => {
+                            let remote = remote_controller
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(remote) = remote {
+                                remote.revoke_approval_tokens(&request_id);
+                            }
+                            let _ = events_tx.send(DaemonEvent::ApprovalCancelled {
+                                request_id,
+                                reason,
+                            });
                         }
                         Ok(ev) => {
                             let _ = events_tx.send(ev);
@@ -422,6 +759,14 @@ async fn run_accept_loop(
         conn_tasks.abort_all();
         let abort_drain = async { while conn_tasks.join_next().await.is_some() {} };
         let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, abort_drain).await;
+    }
+
+    let remote_srv = {
+        state.set_remote_controller(None);
+        state.remote_server.lock().await.take()
+    };
+    if let Some(srv) = remote_srv {
+        srv.shutdown().await;
     }
 
     let _ = relay_task.await;
@@ -531,14 +876,19 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
         IpcRequest::Ping => ok_json(&serde_json::json!({ "pong": true })),
         IpcRequest::Status => {
             let cfg = state.config.read().await.clone();
-            let tunnel = match state.current_remote() {
+            let remote = state.current_remote();
+            let tunnel = match remote.as_ref() {
                 Some(remote) => remote.tunnel_status(),
                 None => default_tunnel_status(&cfg),
             };
+            let http_bind = remote
+                .as_ref()
+                .and_then(|r| r.local_http_bind())
+                .unwrap_or_else(|| format!("{}:{}", cfg.daemon.host, cfg.daemon.port));
             let snapshot = DaemonStatusSnapshot {
                 pid: std::process::id(),
                 vault_unlocked: state.store.is_unlocked(),
-                http_bind: format!("{}:{}", cfg.daemon.host, cfg.daemon.port),
+                http_bind,
                 tunnel,
                 pending_approvals: state.hub.approval_broker().pending_requests().len(),
                 servers: state.hub.server_statuses(),
@@ -595,6 +945,9 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
                 .store
                 .set_auto_lock(auto_lock_duration(new_cfg.daemon.auto_lock_secs));
             state.hub.reload_config(new_cfg.clone()).await;
+            if let Some(remote) = state.current_remote() {
+                remote.update_default_cloud_profile(&new_cfg.tunnel.profile);
+            }
             *state.config.write().await = new_cfg;
             let store = Arc::clone(&state.store);
             if let Ok(redactor) =
@@ -653,6 +1006,9 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
             decision,
         } => {
             if state.hub.approval_broker().resolve(&request_id, decision) {
+                if let Some(remote) = state.current_remote() {
+                    remote.revoke_approval_tokens(&request_id);
+                }
                 ok_json(&serde_json::json!({ "resolved": true, "request_id": request_id }))
             } else {
                 IpcResponse::error(
@@ -697,12 +1053,16 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
             None => IpcResponse::error("remote_unavailable", "Remote HTTP server is not running"),
         },
         IpcRequest::RevokeCloudClient { client_id } => match state.current_remote() {
-            Some(remote) => match remote.revoke_cloud_client(&client_id) {
-                Ok(revoked) => {
-                    ok_json(&serde_json::json!({ "revoked": revoked, "client_id": client_id }))
+            Some(remote) => {
+                let cid = client_id.clone();
+                match tokio::task::spawn_blocking(move || remote.revoke_cloud_client(&cid)).await {
+                    Ok(Ok(revoked)) => {
+                        ok_json(&serde_json::json!({ "revoked": revoked, "client_id": client_id }))
+                    }
+                    Ok(Err(msg)) => IpcResponse::error("revoke_failed", msg),
+                    Err(err) => IpcResponse::error("internal_error", err.to_string()),
                 }
-                Err(msg) => IpcResponse::error("revoke_failed", msg),
-            },
+            }
             None => IpcResponse::error("remote_unavailable", "Remote HTTP server is not running"),
         },
         IpcRequest::SubscribeEvents | IpcRequest::Shutdown => IpcResponse::error(
@@ -1410,6 +1770,456 @@ mod tests {
 
         drop(write_half);
         drop(reader);
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_with_remote_wires_pairing_clients_approval_url_reload_and_shutdown() {
+        use tokio::io::AsyncWriteExt;
+        use vaulty_core::config::{ProfileConfig, TunnelConfig};
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.daemon.port = port;
+        cfg.tunnel = TunnelConfig {
+            driver: TunnelDriverKind::External,
+            profile: "cloud-safe".into(),
+            public_url: "https://vaulty-test.example.com".into(),
+            cloudflare_token: None,
+        };
+        cfg.profiles
+            .insert("cloud-safe".into(), ProfileConfig::default());
+        cfg.profiles.insert("work".into(), ProfileConfig::default());
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let cancel = CancellationToken::new();
+        let handle = start_daemon_with_remote(paths.clone(), None, cancel)
+            .await
+            .unwrap();
+        let endpoint = paths.ipc_endpoint();
+
+        // 1. Status reflects live HTTP bind and external tunnel URL
+        let status_resp = crate::ipc_transport::IpcClient::request(&endpoint, &IpcRequest::Status)
+            .await
+            .unwrap();
+        let status: DaemonStatusSnapshot = match status_resp {
+            IpcResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("expected Status Ok, got {other:?}"),
+        };
+        assert_eq!(status.http_bind, format!("127.0.0.1:{port}"));
+        assert!(status.tunnel.active);
+        assert_eq!(status.tunnel.driver, "external");
+        assert_eq!(
+            status.tunnel.public_url.as_deref(),
+            Some("https://vaulty-test.example.com")
+        );
+        assert_eq!(status.tunnel.profile, "cloud-safe");
+
+        // 2. StartPairing rejects unknown profile and issues PIN + public URL for valid profile
+        let bad_pair = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::StartPairing {
+                profile: "ghost".into(),
+                ttl_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            bad_pair,
+            IpcResponse::Error { ref code, .. } if code == "pairing_failed"
+        ));
+
+        let ok_pair = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::StartPairing {
+                profile: "cloud-safe".into(),
+                ttl_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+        let pair_dto: PairingSessionDto = match ok_pair {
+            IpcResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("expected StartPairing Ok, got {other:?}"),
+        };
+        assert_eq!(pair_dto.pin.expose().len(), 6);
+        assert_eq!(
+            pair_dto.public_mcp_url.as_deref(),
+            Some("https://vaulty-test.example.com/p/cloud-safe/mcp")
+        );
+
+        // 3. ListCloudClients + RevokeCloudClient operate against persisted state.json
+        let list_empty =
+            crate::ipc_transport::IpcClient::request(&endpoint, &IpcRequest::ListCloudClients)
+                .await
+                .unwrap();
+        assert_eq!(
+            list_empty,
+            IpcResponse::Ok {
+                data: serde_json::json!([])
+            }
+        );
+        let revoke_missing = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::RevokeCloudClient {
+                client_id: "nonexistent".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            revoke_missing,
+            IpcResponse::Ok {
+                data: serde_json::json!({ "revoked": false, "client_id": "nonexistent" })
+            }
+        );
+
+        // 4. ReloadConfig updates default cloud profile on the remote controller
+        let mut updated_cfg = cfg.clone();
+        updated_cfg.tunnel.profile = "work".into();
+        updated_cfg.save_to(&paths.config_file()).unwrap();
+        let reload = crate::ipc_transport::IpcClient::request(&endpoint, &IpcRequest::ReloadConfig)
+            .await
+            .unwrap();
+        assert!(matches!(reload, IpcResponse::Ok { .. }));
+        let status_after =
+            match crate::ipc_transport::IpcClient::request(&endpoint, &IpcRequest::Status)
+                .await
+                .unwrap()
+            {
+                IpcResponse::Ok { data } => {
+                    serde_json::from_value::<DaemonStatusSnapshot>(data).unwrap()
+                }
+                other => panic!("expected Status Ok, got {other:?}"),
+            };
+        assert_eq!(status_after.tunnel.profile, "work");
+
+        // 5. Loopback approval URL rejects proxy headers, revokes cleanly, and never enters logs
+        let remote = handle.state().current_remote().unwrap();
+        let url = remote.issue_approval_url("req-synthetic-1", 60).unwrap();
+        assert!(url.starts_with(&format!("http://127.0.0.1:{port}/approve/")));
+        let token = url.rsplit('/').next().unwrap().to_string();
+        assert!(!token.is_empty());
+
+        // Check proxy header rejection on live daemon HTTP server
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_raw = format!(
+            "GET /approve/{token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut resp_buf = String::new();
+        stream.read_to_string(&mut resp_buf).await.unwrap();
+        assert!(resp_buf.starts_with("HTTP/1.1 403"));
+
+        // Verify token revocation clears it immediately
+        remote.revoke_approval_tokens("req-synthetic-1");
+        let mut stream2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_raw2 = format!(
+            "GET /approve/{token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream2.write_all(req_raw2.as_bytes()).await.unwrap();
+        let mut resp_buf2 = String::new();
+        stream2.read_to_string(&mut resp_buf2).await.unwrap();
+        assert!(resp_buf2.starts_with("HTTP/1.1 404"));
+
+        // Verify daemon log ring buffer never contains the approval token
+        {
+            let logs = handle.state().logs.lock().unwrap();
+            for entry in logs.iter() {
+                assert!(!entry.message.contains(&token));
+            }
+        }
+
+        // 6. Clean shutdown stops both IPC listener and RemoteServer TCP listener
+        handle.shutdown_and_wait().await.unwrap();
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn daemon_event_relay_populates_approval_url_and_revokes_on_ipc_resolve() {
+        use std::collections::BTreeMap;
+        use std::pin::Pin;
+        use tokio::io::AsyncWriteExt;
+        use vaulty_core::config::{LifecycleMode, ServerConfig, TransportKind};
+        use vaulty_mcp::protocol::McpRoot;
+        use vaulty_mcp::transport::UpstreamTransport;
+        use vaulty_mcp::McpError;
+
+        #[derive(Debug)]
+        struct EchoTransport;
+        impl UpstreamTransport for EchoTransport {
+            fn request<'a, 'b, 'c, 'd>(
+                &'a self,
+                method: &'b str,
+                _params: Option<&'c Value>,
+            ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, McpError>> + Send + 'd>>
+            where
+                'a: 'd,
+                'b: 'd,
+                'c: 'd,
+                Self: 'd,
+            {
+                let method = method.to_string();
+                Box::pin(async move {
+                    match method.as_str() {
+                        "initialize" => Ok(serde_json::json!({
+                            "protocolVersion": "2025-03-26",
+                            "serverInfo": { "name": "echo", "version": "1.0.0" },
+                            "capabilities": { "tools": {} }
+                        })),
+                        "tools/list" => Ok(serde_json::json!({
+                            "tools": [{
+                                "name": "pay",
+                                "description": "Pay",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        })),
+                        "tools/call" => Ok(serde_json::json!({
+                            "content": [{ "type": "text", "text": "ok" }]
+                        })),
+                        other => Err(McpError::MethodNotFound(other.to_string())),
+                    }
+                })
+            }
+            fn notify<'a, 'b, 'c, 'd>(
+                &'a self,
+                _method: &'b str,
+                _params: Option<&'c Value>,
+            ) -> Pin<Box<dyn std::future::Future<Output = Result<(), McpError>> + Send + 'd>>
+            where
+                'a: 'd,
+                'b: 'd,
+                'c: 'd,
+                Self: 'd,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown<'a, 'd>(
+                &'a self,
+            ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'd>>
+            where
+                'a: 'd,
+                Self: 'd,
+            {
+                Box::pin(async {})
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+        }
+
+        #[derive(Debug)]
+        struct EchoFactory;
+        impl TransportFactory for EchoFactory {
+            fn connect<'a, 'b, 'c, 'd, 'e, 'f, 'g>(
+                &'a self,
+                _server_id: &'b str,
+                _config: &'c ServerConfig,
+                _cwd: Option<&'d std::path::Path>,
+                _roots: &'e [McpRoot],
+                _store: &'f dyn SecretStore,
+                _events_tx: broadcast::Sender<DaemonEvent>,
+                _list_changed_tx: broadcast::Sender<String>,
+            ) -> Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Arc<dyn UpstreamTransport>, McpError>>
+                        + Send
+                        + 'g,
+                >,
+            >
+            where
+                'a: 'g,
+                'b: 'g,
+                'c: 'g,
+                'd: 'g,
+                'e: 'g,
+                'f: 'g,
+                Self: 'g,
+            {
+                Box::pin(async move { Ok(Arc::new(EchoTransport) as Arc<dyn UpstreamTransport>) })
+            }
+        }
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let store =
+            FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+        store.init_passphrase("relay-test-pass").unwrap();
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD",
+                Zeroizing::new("4111-1111-1111-1111".to_string()),
+            )
+            .unwrap();
+        store.lock();
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.daemon.port = port;
+        cfg.servers.insert(
+            "echo".into(),
+            ServerConfig {
+                enabled: true,
+                transport: TransportKind::Stdio,
+                command: Some("mock".into()),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                lifecycle: LifecycleMode::Shared,
+                idle_timeout_secs: 0,
+            },
+        );
+        cfg.profiles.get_mut("default").unwrap().servers = vec!["echo".into()];
+        cfg.user_secrets.insert(
+            "CARD".into(),
+            UserSecretPolicy {
+                description: "Card".into(),
+                tags: Vec::new(),
+                allowed_tools: vec!["echo:pay".into()],
+                approval: ApprovalMode::Always,
+                block_images: true,
+            },
+        );
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let cancel = CancellationToken::new();
+        let handle = start_daemon_with_remote(paths.clone(), Some(Arc::new(EchoFactory)), cancel)
+            .await
+            .unwrap();
+        let endpoint = paths.ipc_endpoint();
+
+        let unlock = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::UnlockVault {
+                passphrase: Some(RedactedString::new("relay-test-pass")),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(unlock, IpcResponse::Ok { .. }));
+
+        let mut events_reader = crate::ipc_transport::IpcClient::subscribe_events(&endpoint)
+            .await
+            .unwrap();
+        let bridge = crate::ipc_transport::IpcClient::open_bridge(
+            &endpoint,
+            &BridgeInit {
+                client_name: "relay-tester".into(),
+                profile: None,
+                server: None,
+                cwd: None,
+                roots: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let (bridge_read, mut bridge_write) = tokio::io::split(bridge);
+        let mut bridge_reader = BufReader::new(bridge_read);
+        let mut bridge_buf = Zeroizing::new(Vec::new());
+
+        write_ndjson_line(
+            &mut bridge_write,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "echo__pay", "arguments": { "card": "{{vault:CARD}}" } }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let approval_dto = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ev_buf = Zeroizing::new(Vec::new());
+            loop {
+                let line = read_ndjson_line(&mut events_reader, &mut ev_buf)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let DaemonEvent::ApprovalRequested(dto) = parse_ndjson_line(&line).unwrap() {
+                    return dto;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let url = approval_dto.approval_url.unwrap();
+        assert!(url.starts_with(&format!("http://127.0.0.1:{port}/approve/")));
+        let token = url.rsplit('/').next().unwrap().to_string();
+
+        // Resolving via IPC must immediately revoke the unused approval URL token.
+        let resolved = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::ResolveApproval {
+                request_id: approval_dto.request_id,
+                decision: vaulty_core::ipc::ApprovalDecision::ApproveOnce,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resolved, IpcResponse::Ok { .. }));
+
+        let call_line = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_ndjson_line(&mut bridge_reader, &mut bridge_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let rpc_resp: Value = parse_ndjson_line(&call_line).unwrap();
+        assert!(rpc_resp.get("result").is_some());
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_raw = format!(
+            "GET /approve/{token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut resp_buf = String::new();
+        stream.read_to_string(&mut resp_buf).await.unwrap();
+        assert!(resp_buf.starts_with("HTTP/1.1 404"));
+
+        // Confirm token never entered daemon logs.
+        {
+            let logs = handle.state().logs.lock().unwrap();
+            for entry in logs.iter() {
+                assert!(!entry.message.contains(&token));
+            }
+        }
+
+        drop(events_reader);
+        drop(bridge_write);
+        drop(bridge_reader);
         handle.shutdown_and_wait().await.unwrap();
     }
 }

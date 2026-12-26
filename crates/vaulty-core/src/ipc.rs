@@ -145,7 +145,7 @@ pub struct CloudClientSummary {
     pub last_used_unix: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequestDto {
     pub request_id: String,
     pub client_name: String,
@@ -155,6 +155,27 @@ pub struct ApprovalRequestDto {
     pub arguments_preview: Value,
     pub secret_keys: Vec<String>,
     pub expires_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_url: Option<String>,
+}
+
+impl fmt::Debug for ApprovalRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRequestDto")
+            .field("request_id", &self.request_id)
+            .field("client_name", &self.client_name)
+            .field("profile", &self.profile)
+            .field("server_id", &self.server_id)
+            .field("tool_name", &self.tool_name)
+            .field("arguments_preview", &self.arguments_preview)
+            .field("secret_keys", &self.secret_keys)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field(
+                "approval_url",
+                &self.approval_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,11 +255,31 @@ mod tests {
             }),
             secret_keys: vec!["NUMEROS_CB_1".into()],
             expires_at_unix: 1_800_000_000,
+            approval_url: None,
         });
         let evt_line = serde_json::to_string(&evt).unwrap();
         assert!(!evt_line.contains('\n'));
+        assert!(!evt_line.contains("approval_url"));
         let decoded_evt: DaemonEvent = serde_json::from_str(&evt_line).unwrap();
         assert_eq!(evt, decoded_evt);
+
+        let evt_with_url = DaemonEvent::ApprovalRequested(ApprovalRequestDto {
+            request_id: "req-43".into(),
+            client_name: "ChatGPT".into(),
+            profile: "cloud-safe".into(),
+            server_id: "playwright".into(),
+            tool_name: "fill".into(),
+            arguments_preview: serde_json::json!({}),
+            secret_keys: vec!["NUMEROS_CB_1".into()],
+            expires_at_unix: 1_800_000_000,
+            approval_url: Some("http://127.0.0.1:4173/approve/secret-token-xyz".into()),
+        });
+        let dbg = format!("{evt_with_url:?}");
+        assert!(!dbg.contains("secret-token-xyz"));
+        assert!(dbg.contains("[REDACTED]"));
+        let roundtrip_url: DaemonEvent =
+            serde_json::from_str(&serde_json::to_string(&evt_with_url).unwrap()).unwrap();
+        assert_eq!(evt_with_url, roundtrip_url);
     }
 
     #[test]

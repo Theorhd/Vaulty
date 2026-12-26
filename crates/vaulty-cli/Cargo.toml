@@ -26,6 +26,7 @@ tracing-subscriber.workspace = true
 vaulty-clients = { path = "../vaulty-clients" }
 vaulty-core = { path = "../vaulty-core" }
 vaulty-mcp = { path = "../vaulty-mcp" }
+vaulty-remote = { path = "../vaulty-remote" }
 vaulty-vault = { path = "../vaulty-vault" }
 zeroize.workspace = true
 

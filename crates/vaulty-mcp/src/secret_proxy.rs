@@ -715,6 +715,7 @@ impl SecretProxyMiddleware {
                 arguments_preview: arguments.clone(),
                 secret_keys: keys.clone(),
                 expires_at_unix: unix_now().saturating_add(timeout.as_secs()),
+                approval_url: None,
             };
 
             let mut rx = self.approvals.register(dto);

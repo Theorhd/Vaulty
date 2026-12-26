@@ -395,6 +395,12 @@ impl McpHub {
             .collect()
     }
 
+    /// Returns whether `profile` exists in the current configuration.
+    #[must_use]
+    pub fn has_profile(&self, profile: &str) -> bool {
+        read_unpoisoned(&self.config).profiles.contains_key(profile)
+    }
+
     /// Returns whether `profile` enables blind injection of user-namespace secrets.
     #[must_use]
     pub fn profile_expose_user_secrets(&self, profile: &str) -> bool {

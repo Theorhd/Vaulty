@@ -3,7 +3,9 @@ pub mod http;
 pub mod jwt;
 pub mod oauth;
 pub mod pairing;
+pub mod server;
 pub mod state_store;
+pub mod tunnel;
 
 pub use error::RemoteError;
 pub use http::{
@@ -19,8 +21,14 @@ pub use oauth::{
     compute_pkce_s256, html_escape, is_allowed_redirect_uri, oauth_router, OAuthService, OAuthState,
 };
 pub use pairing::{LocalApprovalTokens, PairingManager};
+pub use server::{RemoteServer, RemoteServerConfig};
 pub use state_store::{
     constant_time_eq_hex, generate_random_hex, sha256_hex, LocalBearerTokenRecord,
     OAuthClientRecord, PersistedState, RefreshTokenRecord, RotatedRefreshTokenRecord, StateStore,
     MAX_REGISTERED_CLIENTS, MAX_REVOKED_JTIS, MAX_ROTATED_REFRESH_TOKENS,
+};
+pub use tunnel::{
+    build_tunnel_driver, extract_trycloudflare_url_from_line, parse_tailscale_dns_name,
+    validate_cloudflared_token_ref, validate_https_public_url, validate_trycloudflare_url,
+    CloudflaredDriver, ExternalByoDriver, TailscaleFunnelDriver, TunnelDriver, TunnelHandle,
 };
