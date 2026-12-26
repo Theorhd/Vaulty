@@ -2,6 +2,7 @@ pub mod dlp;
 pub mod error;
 pub mod protocol;
 pub mod secret_proxy;
+pub mod supervisor;
 pub mod transport;
 
 pub use error::{
