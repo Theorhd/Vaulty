@@ -1,6 +1,7 @@
 pub mod dlp;
 pub mod error;
 pub mod protocol;
+pub mod secret_proxy;
 
 pub use error::{
     McpError, RPC_ERR_APPROVAL_DENIED, RPC_ERR_INTERNAL, RPC_ERR_INVALID_PARAMS,

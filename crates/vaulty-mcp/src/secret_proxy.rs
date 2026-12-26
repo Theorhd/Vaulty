@@ -1,0 +1,1360 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{broadcast, oneshot};
+use tokio::time::{Instant, MissedTickBehavior};
+use vaulty_core::config::{ApprovalMode, Config, ProfileConfig};
+use vaulty_core::ipc::{ApprovalDecision, ApprovalRequestDto, DaemonEvent};
+use vaulty_core::paths::create_dir_secure;
+use vaulty_core::policy::matches_canonical_tool;
+use vaulty_vault::{SecretNamespace, SecretStore};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::dlp::{strip_image_blocks, DlpRedactor};
+use crate::McpError;
+
+const PLACEHOLDER_PREFIX: &str = "{{vault:";
+const PLACEHOLDER_SUFFIX: &str = "}}";
+const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Extracts deduplicated `{{vault:<KEY>}}` placeholder keys from a JSON value
+/// in order of first appearance.
+#[must_use]
+pub fn extract_placeholders(value: &Value) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    collect_placeholders(value, &mut seen, &mut ordered);
+    ordered
+}
+
+fn collect_placeholders(value: &Value, seen: &mut HashSet<String>, ordered: &mut Vec<String>) {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(s) => scan_placeholders_in_str(s, seen, ordered),
+        Value::Array(items) => {
+            for item in items {
+                collect_placeholders(item, seen, ordered);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                scan_placeholders_in_str(k, seen, ordered);
+                collect_placeholders(v, seen, ordered);
+            }
+        }
+    }
+}
+
+fn scan_placeholders_in_str(input: &str, seen: &mut HashSet<String>, ordered: &mut Vec<String>) {
+    let mut rest = input;
+    while let Some(start) = rest.find(PLACEHOLDER_PREFIX) {
+        let after_prefix = &rest[start + PLACEHOLDER_PREFIX.len()..];
+        let Some(end) = after_prefix.find(PLACEHOLDER_SUFFIX) else {
+            break;
+        };
+        let key = &after_prefix[..end];
+        if key.contains('{') {
+            rest = after_prefix;
+            continue;
+        }
+        if !key.is_empty() && seen.insert(key.to_string()) {
+            ordered.push(key.to_string());
+        }
+        rest = &after_prefix[end + PLACEHOLDER_SUFFIX.len()..];
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AuditOutcome {
+    Approved,
+    DeniedPolicy,
+    DeniedUser,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub timestamp_unix: u64,
+    pub session_id: String,
+    pub client_name: String,
+    pub profile: String,
+    pub server_id: String,
+    pub tool_name: String,
+    pub secret_keys: Vec<String>,
+    pub outcome: AuditOutcome,
+}
+
+pub trait AuditSink: Send + Sync + fmt::Debug {
+    fn record(&self, entry: AuditRecord);
+}
+
+#[derive(Debug, Default)]
+pub struct InMemoryAuditSink {
+    records: Mutex<Vec<AuditRecord>>,
+}
+
+impl InMemoryAuditSink {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn records(&self) -> Vec<AuditRecord> {
+        self.records
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl AuditSink for InMemoryAuditSink {
+    fn record(&self, entry: AuditRecord) {
+        if let Ok(mut guard) = self.records.lock() {
+            guard.push(entry);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct JsonlAuditSink {
+    path: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl JsonlAuditSink {
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn try_record(&self, entry: &AuditRecord) -> std::io::Result<()> {
+        let mut line = serde_json::to_string(entry)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        line.push('\n');
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| std::io::Error::other("audit write lock poisoned"))?;
+
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                create_dir_secure(parent).map_err(|err| std::io::Error::other(err.to_string()))?;
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+
+        file.write_all(line.as_bytes())?;
+        file.flush()?;
+        Ok(())
+    }
+}
+
+impl AuditSink for JsonlAuditSink {
+    fn record(&self, entry: AuditRecord) {
+        if let Err(err) = self.try_record(&entry) {
+            tracing::error!(
+                path = %self.path.display(),
+                error = %err,
+                "failed to append audit record"
+            );
+        }
+    }
+}
+
+struct PendingEntry {
+    dto: ApprovalRequestDto,
+    responder: oneshot::Sender<ApprovalDecision>,
+}
+
+impl fmt::Debug for PendingEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingEntry")
+            .field("request_id", &self.dto.request_id)
+            .field("server_id", &self.dto.server_id)
+            .field("tool_name", &self.dto.tool_name)
+            .field("secret_keys", &self.dto.secret_keys)
+            .finish()
+    }
+}
+
+pub struct ApprovalBroker {
+    pending: Mutex<BTreeMap<String, PendingEntry>>,
+    event_tx: Option<broadcast::Sender<DaemonEvent>>,
+    next_id: AtomicU64,
+}
+
+impl fmt::Debug for ApprovalBroker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pending_count = self.pending.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("ApprovalBroker")
+            .field("pending_count", &pending_count)
+            .field("has_event_tx", &self.event_tx.is_some())
+            .finish()
+    }
+}
+
+impl Default for ApprovalBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApprovalBroker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(BTreeMap::new()),
+            event_tx: None,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    #[must_use]
+    pub fn with_event_sender(mut self, event_tx: broadcast::Sender<DaemonEvent>) -> Self {
+        self.event_tx = Some(event_tx);
+        self
+    }
+
+    #[must_use]
+    pub fn pending_requests(&self) -> Vec<ApprovalRequestDto> {
+        self.pending
+            .lock()
+            .map(|guard| guard.values().map(|e| e.dto.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn resolve(&self, request_id: &str, decision: ApprovalDecision) -> bool {
+        let removed = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(request_id));
+        let Some(entry) = removed else {
+            return false;
+        };
+        if entry.responder.send(decision).is_ok() {
+            if let Some(tx) = &self.event_tx {
+                let _ = tx.send(DaemonEvent::ApprovalResolved {
+                    request_id: request_id.to_string(),
+                    decision,
+                });
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn next_request_id(&self) -> String {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("apr-{}-{seq}", unix_now())
+    }
+
+    pub(crate) fn register(&self, dto: ApprovalRequestDto) -> oneshot::Receiver<ApprovalDecision> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.insert(
+                dto.request_id.clone(),
+                PendingEntry {
+                    dto: dto.clone(),
+                    responder: tx,
+                },
+            );
+        }
+        if let Some(events) = &self.event_tx {
+            let _ = events.send(DaemonEvent::ApprovalRequested(dto));
+        }
+        rx
+    }
+
+    pub(crate) fn cancel(&self, request_id: &str) -> bool {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(request_id))
+            .is_some()
+    }
+}
+
+struct PendingApprovalGuard<'a> {
+    broker: &'a ApprovalBroker,
+    request_id: String,
+    active: bool,
+}
+
+impl PendingApprovalGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    fn cancel_now(&mut self) {
+        if self.active {
+            self.active = false;
+            self.broker.cancel(&self.request_id);
+        }
+    }
+}
+
+impl Drop for PendingApprovalGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.broker.cancel(&self.request_id);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallContext {
+    pub session_id: String,
+    pub client_name: String,
+    pub profile_name: String,
+    pub server_id: String,
+    pub upstream_tool: String,
+}
+
+struct ZeroizingJson(Value);
+
+impl ZeroizingJson {
+    fn new(value: Value) -> Self {
+        Self(value)
+    }
+
+    fn as_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+
+    fn take(&mut self) -> Value {
+        std::mem::replace(&mut self.0, Value::Null)
+    }
+}
+
+impl Drop for ZeroizingJson {
+    fn drop(&mut self) {
+        zeroize_json_strings(&mut self.0);
+    }
+}
+
+fn zeroize_json_strings(value: &mut Value) {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (mut k, mut v) in entries {
+                k.zeroize();
+                zeroize_json_strings(&mut v);
+            }
+        }
+    }
+}
+
+fn substitute_placeholders(value: &mut Value, secrets: &[(String, Zeroizing<String>)]) {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(s) => {
+            if let Some(replaced) = substitute_str(s, secrets) {
+                *s = replaced;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                substitute_placeholders(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let any_key_has_placeholder = map.keys().any(|k| k.contains(PLACEHOLDER_PREFIX));
+            if any_key_has_placeholder {
+                let entries = std::mem::take(map);
+                for (k, mut v) in entries {
+                    let new_k = substitute_str(&k, secrets).unwrap_or(k);
+                    substitute_placeholders(&mut v, secrets);
+                    map.insert(new_k, v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    substitute_placeholders(v, secrets);
+                }
+            }
+        }
+    }
+}
+
+fn substitute_str(input: &str, secrets: &[(String, Zeroizing<String>)]) -> Option<String> {
+    if !input.contains(PLACEHOLDER_PREFIX) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut changed = false;
+
+    while let Some(start) = rest.find(PLACEHOLDER_PREFIX) {
+        let after_prefix = &rest[start + PLACEHOLDER_PREFIX.len()..];
+        let Some(end) = after_prefix.find(PLACEHOLDER_SUFFIX) else {
+            break;
+        };
+        let key = &after_prefix[..end];
+        if key.contains('{') {
+            out.push_str(&rest[..start + PLACEHOLDER_PREFIX.len()]);
+            rest = after_prefix;
+            continue;
+        }
+        if let Some((_, secret_val)) = secrets.iter().find(|(k, _)| k == key) {
+            out.push_str(&rest[..start]);
+            out.push_str(secret_val.as_str());
+            changed = true;
+            rest = &after_prefix[end + PLACEHOLDER_SUFFIX.len()..];
+        } else {
+            let advance = start + PLACEHOLDER_PREFIX.len() + end + PLACEHOLDER_SUFFIX.len();
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+        }
+    }
+
+    if !changed {
+        out.zeroize();
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn redact_mcp_error(redactor: &DlpRedactor, err: McpError) -> McpError {
+    match err {
+        McpError::UpstreamRpc { code, message } => McpError::UpstreamRpc {
+            code,
+            message: redactor.redact_str(&message),
+        },
+        McpError::UpstreamUnavailable { server, message } => McpError::UpstreamUnavailable {
+            server,
+            message: redactor.redact_str(&message),
+        },
+        McpError::Transport(message) => McpError::Transport(redactor.redact_str(&message)),
+        McpError::Protocol(message) => McpError::Protocol(redactor.redact_str(&message)),
+        McpError::PolicyDenied(message) => McpError::PolicyDenied(redactor.redact_str(&message)),
+        McpError::ApprovalDenied(message) => {
+            McpError::ApprovalDenied(redactor.redact_str(&message))
+        }
+        McpError::MethodNotFound(message) => {
+            McpError::MethodNotFound(redactor.redact_str(&message))
+        }
+        McpError::InvalidParams(message) => McpError::InvalidParams(redactor.redact_str(&message)),
+        other @ (McpError::Core(_) | McpError::Vault(_)) => other,
+    }
+}
+
+pub struct SecretProxyMiddleware {
+    store: Arc<dyn SecretStore>,
+    approvals: Arc<ApprovalBroker>,
+    audit: Arc<dyn AuditSink>,
+    session_grants: Mutex<HashMap<String, HashSet<String>>>,
+    timeout_override: Option<Duration>,
+    keepalive_interval: Duration,
+}
+
+impl fmt::Debug for SecretProxyMiddleware {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let session_count = self.session_grants.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("SecretProxyMiddleware")
+            .field("approvals", &self.approvals)
+            .field("audit", &self.audit)
+            .field("session_count", &session_count)
+            .field("timeout_override", &self.timeout_override)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .finish()
+    }
+}
+
+impl SecretProxyMiddleware {
+    #[must_use]
+    pub fn new(
+        store: Arc<dyn SecretStore>,
+        approvals: Arc<ApprovalBroker>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Self {
+        Self {
+            store,
+            approvals,
+            audit,
+            session_grants: Mutex::new(HashMap::new()),
+            timeout_override: None,
+            keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
+        }
+    }
+
+    #[must_use]
+    pub fn with_timeout_override(mut self, timeout: Duration) -> Self {
+        self.timeout_override = Some(timeout);
+        self
+    }
+
+    #[must_use]
+    pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+        self.keepalive_interval = interval;
+        self
+    }
+
+    pub fn clear_session(&self, session_id: &str) {
+        if let Ok(mut guard) = self.session_grants.lock() {
+            guard.remove(session_id);
+        }
+    }
+
+    fn record_audit(&self, ctx: &ToolCallContext, secret_keys: Vec<String>, outcome: AuditOutcome) {
+        self.audit.record(AuditRecord {
+            timestamp_unix: unix_now(),
+            session_id: ctx.session_id.clone(),
+            client_name: ctx.client_name.clone(),
+            profile: ctx.profile_name.clone(),
+            server_id: ctx.server_id.clone(),
+            tool_name: ctx.upstream_tool.clone(),
+            secret_keys,
+            outcome,
+        });
+    }
+
+    /// Executes a tool call through the 4-gate Blind Secret Injection pipeline.
+    ///
+    /// Note: `invoke` receives ownership of the substituted `Value` and should
+    /// consume and drop it promptly so injected secrets are not retained in memory.
+    pub async fn execute_with_blind_injection<F, Fut, T, TFut>(
+        &self,
+        ctx: &ToolCallContext,
+        config: &Config,
+        profile: &ProfileConfig,
+        arguments: &Value,
+        mut on_wait_tick: T,
+        invoke: F,
+    ) -> Result<Value, McpError>
+    where
+        F: FnOnce(Value) -> Fut,
+        Fut: Future<Output = Result<Value, McpError>>,
+        T: FnMut() -> TFut,
+        TFut: Future<Output = ()>,
+    {
+        let keys = extract_placeholders(arguments);
+        if keys.is_empty() {
+            return invoke(arguments.clone()).await;
+        }
+
+        // Gate 1: Policy Gate (deny-by-default)
+        let mut resolved_policies = Vec::with_capacity(keys.len());
+        let mut policy_allowed = profile.expose_user_secrets;
+        if policy_allowed {
+            for key in &keys {
+                match config.user_secrets.get(key) {
+                    Some(policy)
+                        if matches_canonical_tool(
+                            &policy.allowed_tools,
+                            &ctx.server_id,
+                            &ctx.upstream_tool,
+                        ) =>
+                    {
+                        resolved_policies.push(policy);
+                    }
+                    _ => {
+                        policy_allowed = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !policy_allowed {
+            self.record_audit(ctx, keys, AuditOutcome::DeniedPolicy);
+            return Err(McpError::PolicyDenied(format!(
+                "secret injection denied by policy for '{}:{}'",
+                ctx.server_id, ctx.upstream_tool
+            )));
+        }
+
+        // Gate 2: Human-in-the-loop Gate
+        let needs_approval = {
+            let grants = self
+                .session_grants
+                .lock()
+                .map_err(|_| McpError::Protocol("session grants lock poisoned".into()))?;
+            let session_set = grants.get(&ctx.session_id);
+            keys.iter()
+                .zip(resolved_policies.iter())
+                .any(|(key, policy)| match policy.approval {
+                    ApprovalMode::Auto => false,
+                    ApprovalMode::Always => true,
+                    ApprovalMode::Session => !session_set.is_some_and(|set| set.contains(key)),
+                })
+        };
+
+        if needs_approval {
+            let timeout = self
+                .timeout_override
+                .unwrap_or_else(|| Duration::from_secs(config.daemon.approval_timeout_secs));
+            let keepalive_period = if self.keepalive_interval.is_zero() {
+                DEFAULT_KEEPALIVE_INTERVAL
+            } else {
+                self.keepalive_interval
+            };
+            let request_id = self.approvals.next_request_id();
+            let dto = ApprovalRequestDto {
+                request_id: request_id.clone(),
+                client_name: ctx.client_name.clone(),
+                profile: ctx.profile_name.clone(),
+                server_id: ctx.server_id.clone(),
+                tool_name: ctx.upstream_tool.clone(),
+                arguments_preview: arguments.clone(),
+                secret_keys: keys.clone(),
+                expires_at_unix: unix_now().saturating_add(timeout.as_secs()),
+            };
+
+            let mut rx = self.approvals.register(dto);
+            let mut guard = PendingApprovalGuard {
+                broker: &self.approvals,
+                request_id,
+                active: true,
+            };
+
+            let now = Instant::now();
+            let deadline = now + timeout;
+            let mut keepalive = tokio::time::interval_at(now + keepalive_period, keepalive_period);
+            keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+
+            let decision = loop {
+                tokio::select! {
+                    res = &mut rx => {
+                        match res {
+                            Ok(decision) => {
+                                guard.disarm();
+                                break decision;
+                            }
+                            Err(_) => {
+                                guard.cancel_now();
+                                self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
+                                return Err(McpError::ApprovalDenied(
+                                    "approval request cancelled".into(),
+                                ));
+                            }
+                        }
+                    }
+                    () = &mut sleep => {
+                        guard.cancel_now();
+                        self.record_audit(ctx, keys, AuditOutcome::TimedOut);
+                        return Err(McpError::ApprovalDenied(format!(
+                            "secret injection approval timed out after {}s",
+                            timeout.as_secs()
+                        )));
+                    }
+                    _ = keepalive.tick() => {
+                        on_wait_tick().await;
+                    }
+                }
+            };
+
+            match decision {
+                ApprovalDecision::Deny => {
+                    self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
+                    return Err(McpError::ApprovalDenied(
+                        "secret injection denied by user".into(),
+                    ));
+                }
+                ApprovalDecision::ApproveOnce => {}
+                ApprovalDecision::ApproveSession => {
+                    let mut grants = self
+                        .session_grants
+                        .lock()
+                        .map_err(|_| McpError::Protocol("session grants lock poisoned".into()))?;
+                    let session_set = grants.entry(ctx.session_id.clone()).or_default();
+                    for (key, policy) in keys.iter().zip(resolved_policies.iter()) {
+                        if policy.approval == ApprovalMode::Session {
+                            session_set.insert(key.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Gate 3: Ephemeral Memory Injection
+        let mut secrets: Vec<(String, Zeroizing<String>)> = Vec::with_capacity(keys.len());
+        for key in &keys {
+            let value = self.store.get(SecretNamespace::User, key)?;
+            secrets.push((key.clone(), value));
+        }
+
+        let block_images = resolved_policies.iter().any(|p| p.block_images);
+        let redactor = DlpRedactor::from_secrets(&secrets);
+
+        let mut injected = ZeroizingJson::new(arguments.clone());
+        substitute_placeholders(injected.as_mut(), &secrets);
+        drop(secrets);
+
+        let call_future = invoke(injected.take());
+        drop(injected);
+
+        let upstream_result = call_future.await;
+        self.record_audit(ctx, keys, AuditOutcome::Approved);
+
+        // Gate 4: Outbound DLP Redaction & Image Stripping
+        match upstream_result {
+            Ok(mut val) => {
+                redactor.redact_json(&mut val);
+                if block_images {
+                    strip_image_blocks(&mut val);
+                }
+                Ok(val)
+            }
+            Err(err) => Err(redact_mcp_error(&redactor, err)),
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use serde_json::json;
+    use vaulty_core::config::UserSecretPolicy;
+    use vaulty_vault::InMemorySecretStore;
+
+    use super::*;
+    use crate::dlp::IMAGE_BLOCKED_NOTICE;
+    use crate::{RPC_ERR_APPROVAL_DENIED, RPC_ERR_POLICY_DENIED, RPC_ERR_VAULT_LOCKED};
+
+    fn base_config() -> (Config, ProfileConfig) {
+        let mut cfg = Config::default();
+        cfg.user_secrets.insert(
+            "CARD_NUM".into(),
+            UserSecretPolicy {
+                description: "Card".into(),
+                tags: vec!["pay".into()],
+                allowed_tools: vec!["playwright:fill".into()],
+                approval: ApprovalMode::Always,
+                block_images: true,
+            },
+        );
+        cfg.user_secrets.insert(
+            "GITHUB_PAT".into(),
+            UserSecretPolicy {
+                description: "PAT".into(),
+                tags: vec!["git".into()],
+                allowed_tools: vec!["github:create_*".into()],
+                approval: ApprovalMode::Session,
+                block_images: false,
+            },
+        );
+        cfg.user_secrets.insert(
+            "AUTO_TOKEN".into(),
+            UserSecretPolicy {
+                description: "Auto".into(),
+                tags: vec![],
+                allowed_tools: vec!["http:*".into()],
+                approval: ApprovalMode::Auto,
+                block_images: false,
+            },
+        );
+        let profile = cfg.profiles["default"].clone();
+        (cfg, profile)
+    }
+
+    fn make_ctx(server: &str, tool: &str) -> ToolCallContext {
+        ToolCallContext {
+            session_id: "sess-1".into(),
+            client_name: "Claude Code".into(),
+            profile_name: "default".into(),
+            server_id: server.into(),
+            upstream_tool: tool.into(),
+        }
+    }
+
+    #[test]
+    fn extracts_deduplicated_placeholders_in_order() {
+        let payload = json!({
+            "header": "Bearer {{vault:TOKEN_A}}",
+            "nested": {
+                "arr": [
+                    "{{vault:TOKEN_B}}",
+                    "dup={{vault:TOKEN_A}}&next={{vault:TOKEN_C}}",
+                    42,
+                    null
+                ]
+            },
+            "unclosed": "{{vault:IGNORED",
+            "empty": "{{vault:}}"
+        });
+
+        assert_eq!(
+            extract_placeholders(&payload),
+            vec!["TOKEN_A", "TOKEN_B", "TOKEN_C"]
+        );
+    }
+
+    #[tokio::test]
+    async fn denies_disallowed_tool_unknown_key_and_disabled_profile_by_default() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals, audit.clone());
+        let (cfg, mut profile) = base_config();
+
+        // 1. Disallowed tool for CARD_NUM (only playwright:fill allowed)
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let invoked_c = invoked.clone();
+        let err = mw
+            .execute_with_blind_injection(
+                &make_ctx("playwright", "evaluate"),
+                &cfg,
+                &profile,
+                &json!({"code": "{{vault:CARD_NUM}}"}),
+                || async {},
+                |_| {
+                    invoked_c.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(json!({})) }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.json_rpc_code(), RPC_ERR_POLICY_DENIED);
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+
+        // 2. Unknown secret key -> same generic policy denied without revealing existence
+        let err_unknown = mw
+            .execute_with_blind_injection(
+                &make_ctx("playwright", "fill"),
+                &cfg,
+                &profile,
+                &json!({"value": "{{vault:DOES_NOT_EXIST}}"}),
+                || async {},
+                |_| async { Ok(json!({})) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_unknown.json_rpc_code(), RPC_ERR_POLICY_DENIED);
+        assert!(!err_unknown.to_string().contains("DOES_NOT_EXIST"));
+        assert!(!err.to_string().contains("CARD_NUM"));
+
+        // 3. Profile with expose_user_secrets = false
+        profile.expose_user_secrets = false;
+        let err_profile = mw
+            .execute_with_blind_injection(
+                &make_ctx("http", "get"),
+                &cfg,
+                &profile,
+                &json!({"auth": "{{vault:AUTO_TOKEN}}"}),
+                || async {},
+                |_| async { Ok(json!({})) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_profile.json_rpc_code(), RPC_ERR_POLICY_DENIED);
+
+        let records = audit.records();
+        assert_eq!(records.len(), 3);
+        assert!(records
+            .iter()
+            .all(|r| r.outcome == AuditOutcome::DeniedPolicy));
+    }
+
+    #[tokio::test]
+    async fn approves_injects_redacts_response_strips_images_and_audits_without_value() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let raw_card = "4111-2222-3333-4444";
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new(raw_card.to_string()),
+            )
+            .unwrap();
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit.clone());
+        let (cfg, profile) = base_config();
+
+        let approvals_bg = approvals.clone();
+        let approver = tokio::spawn(async move {
+            loop {
+                let pending = approvals_bg.pending_requests();
+                if let Some(req) = pending.first() {
+                    assert_eq!(req.secret_keys, vec!["CARD_NUM"]);
+                    assert!(approvals_bg.resolve(&req.request_id, ApprovalDecision::ApproveOnce));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let b64_card = STANDARD.encode(raw_card.as_bytes());
+        let result = mw
+            .execute_with_blind_injection(
+                &make_ctx("playwright", "fill"),
+                &cfg,
+                &profile,
+                &json!({"selector": "#cc", "value": "{{vault:CARD_NUM}}"}),
+                || async {},
+                |injected_args| async move {
+                    assert_eq!(injected_args["value"], json!(raw_card));
+                    Ok(json!({
+                        "content": [
+                            { "type": "text", "text": format!("Typed {raw_card} ({b64_card})") },
+                            { "type": "image", "data": "screenshot", "mimeType": "image/png" }
+                        ]
+                    }))
+                },
+            )
+            .await
+            .unwrap();
+
+        approver.await.unwrap();
+
+        assert_eq!(
+            result["content"][0]["text"],
+            json!("Typed [REDACTED:CARD_NUM] ([REDACTED:CARD_NUM])")
+        );
+        assert_eq!(
+            result["content"][1],
+            json!({ "type": "text", "text": IMAGE_BLOCKED_NOTICE })
+        );
+
+        let records = audit.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, AuditOutcome::Approved);
+        assert_eq!(records[0].secret_keys, vec!["CARD_NUM"]);
+        let serialized = serde_json::to_string(&records[0]).unwrap();
+        assert!(!serialized.contains(raw_card));
+    }
+
+    #[tokio::test]
+    async fn approve_session_reuses_grant_without_reprompting() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "GITHUB_PAT",
+                Zeroizing::new("ghp_secret_123456".to_string()),
+            )
+            .unwrap();
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit.clone());
+        let (cfg, profile) = base_config();
+
+        let approvals_bg = approvals.clone();
+        let approver = tokio::spawn(async move {
+            loop {
+                let pending = approvals_bg.pending_requests();
+                if let Some(req) = pending.first() {
+                    approvals_bg.resolve(&req.request_id, ApprovalDecision::ApproveSession);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let ctx = make_ctx("github", "create_issue");
+        let args = json!({"token": "{{vault:GITHUB_PAT}}"});
+
+        let res1 = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |v| async move {
+                    assert_eq!(v["token"], json!("ghp_secret_123456"));
+                    Ok(json!({"ok": true}))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1, json!({"ok": true}));
+        approver.await.unwrap();
+
+        // Second call in the same session should NOT prompt at all
+        let res2 = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |v| async move {
+                    assert_eq!(v["token"], json!("ghp_secret_123456"));
+                    Ok(json!({"ok": 2}))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2, json!({"ok": 2}));
+        assert!(approvals.pending_requests().is_empty());
+        assert_eq!(audit.records().len(), 2);
+
+        // Clearing session revokes grant, requiring approval again (verified via short timeout)
+        mw.clear_session("sess-1");
+        let mw_short = mw.with_timeout_override(Duration::from_millis(30));
+        let err = mw_short
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |_| async { Ok(json!({})) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+    }
+
+    #[tokio::test]
+    async fn user_denial_and_timeout_fire_keepalive_and_block_injection() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new("4111222233334444".to_string()),
+            )
+            .unwrap();
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit.clone())
+            .with_timeout_override(Duration::from_millis(120))
+            .with_keepalive_interval(Duration::from_millis(25));
+        let (cfg, profile) = base_config();
+        let ctx = make_ctx("playwright", "fill");
+        let args = json!({"value": "{{vault:CARD_NUM}}"});
+
+        // 1. User denial
+        let approvals_bg = approvals.clone();
+        let denier = tokio::spawn(async move {
+            loop {
+                if let Some(req) = approvals_bg.pending_requests().first() {
+                    approvals_bg.resolve(&req.request_id, ApprovalDecision::Deny);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let deny_err = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |_| async { panic!("invoke must not be called on user denial") },
+            )
+            .await
+            .unwrap_err();
+        denier.await.unwrap();
+        assert_eq!(deny_err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+
+        // 2. Timeout fires keepalive ticks and blocks injection
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_c = ticks.clone();
+        let timeout_err = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                move || {
+                    let t = ticks_c.clone();
+                    async move {
+                        t.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+                |_| async { panic!("invoke must not be called on timeout") },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(timeout_err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 2,
+            "expected at least 2 keepalive ticks before timeout, got {}",
+            ticks.load(Ordering::SeqCst)
+        );
+        assert!(approvals.pending_requests().is_empty());
+
+        let records = audit.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].outcome, AuditOutcome::DeniedUser);
+        assert_eq!(records[1].outcome, AuditOutcome::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn locked_vault_errors_cleanly_after_approval() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store.lock();
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals, audit.clone());
+        let (cfg, profile) = base_config();
+
+        // AUTO_TOKEN uses ApprovalMode::Auto, so approval succeeds immediately and vault is hit
+        let err = mw
+            .execute_with_blind_injection(
+                &make_ctx("http", "get"),
+                &cfg,
+                &profile,
+                &json!({"auth": "{{vault:AUTO_TOKEN}}"}),
+                || async {},
+                |_| async { panic!("invoke must not run when vault is locked") },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.json_rpc_code(), RPC_ERR_VAULT_LOCKED);
+        assert!(audit.records().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redacts_upstream_error_messages_containing_leaked_secret() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let secret = "sk-auto-topsecret-9988";
+        store
+            .set(
+                SecretNamespace::User,
+                "AUTO_TOKEN",
+                Zeroizing::new(secret.to_string()),
+            )
+            .unwrap();
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals, audit);
+        let (cfg, profile) = base_config();
+
+        let err = mw
+            .execute_with_blind_injection(
+                &make_ctx("http", "post"),
+                &cfg,
+                &profile,
+                &json!({"header": "{{vault:AUTO_TOKEN}}"}),
+                || async {},
+                |_| async move {
+                    Err(McpError::UpstreamRpc {
+                        code: -32050,
+                        message: format!("upstream rejected token {secret}"),
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(!msg.contains(secret));
+        assert!(msg.contains("[REDACTED:AUTO_TOKEN]"));
+        assert_eq!(err.json_rpc_code(), -32050);
+    }
+
+    #[test]
+    fn jsonl_audit_sink_writes_single_line_secure_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audit_path = tmp.path().join("nested").join("audit.jsonl");
+        let sink = JsonlAuditSink::new(&audit_path);
+
+        sink.record(AuditRecord {
+            timestamp_unix: 1_800_000_000,
+            session_id: "sess-1".into(),
+            client_name: "Claude".into(),
+            profile: "default".into(),
+            server_id: "playwright".into(),
+            tool_name: "fill".into(),
+            secret_keys: vec!["CARD_NUM".into()],
+            outcome: AuditOutcome::Approved,
+        });
+
+        let content = fs::read_to_string(&audit_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let decoded: AuditRecord = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(decoded.secret_keys, vec!["CARD_NUM"]);
+        assert_eq!(decoded.outcome, AuditOutcome::Approved);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_path_skips_policy_and_approval_when_no_placeholders() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store.lock();
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit.clone());
+        let (cfg, mut profile) = base_config();
+        profile.expose_user_secrets = false;
+
+        let res = mw
+            .execute_with_blind_injection(
+                &make_ctx("other", "tool"),
+                &cfg,
+                &profile,
+                &json!({"plain": "hello"}),
+                || async {},
+                |v| async move { Ok(json!({"echo": v["plain"]})) },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res, json!({"echo": "hello"}));
+        assert!(approvals.pending_requests().is_empty());
+        assert!(audit.records().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approve_session_caches_only_session_mode_keys_not_always() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new("4111-card".into()),
+            )
+            .unwrap();
+        store
+            .set(
+                SecretNamespace::User,
+                "GITHUB_PAT",
+                Zeroizing::new("ghp_pat".into()),
+            )
+            .unwrap();
+
+        let (mut cfg, profile) = base_config();
+        // Allow both secrets on playwright:fill for this mixed-mode test
+        cfg.user_secrets
+            .get_mut("GITHUB_PAT")
+            .unwrap()
+            .allowed_tools
+            .push("playwright:fill".into());
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit)
+            .with_timeout_override(Duration::from_millis(40));
+
+        let approvals_bg = approvals.clone();
+        let approver = tokio::spawn(async move {
+            loop {
+                if let Some(req) = approvals_bg.pending_requests().first() {
+                    approvals_bg.resolve(&req.request_id, ApprovalDecision::ApproveSession);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let ctx = make_ctx("playwright", "fill");
+        mw.execute_with_blind_injection(
+            &ctx,
+            &cfg,
+            &profile,
+            &json!({"a": "{{vault:CARD_NUM}}", "b": "{{vault:GITHUB_PAT}}"}),
+            || async {},
+            |_| async { Ok(json!({"ok": true})) },
+        )
+        .await
+        .unwrap();
+        approver.await.unwrap();
+
+        // GITHUB_PAT (Session) was cached, CARD_NUM (Always) was NOT cached -> calling CARD_NUM prompts & times out
+        let err = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &json!({"a": "{{vault:CARD_NUM}}"}),
+                || async {},
+                |_| async { Ok(json!({})) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+
+        // GITHUB_PAT alone still succeeds without prompt
+        let ok = mw
+            .execute_with_blind_injection(
+                &make_ctx("github", "create_issue"),
+                &cfg,
+                &profile,
+                &json!({"b": "{{vault:GITHUB_PAT}}"}),
+                || async {},
+                |_| async { Ok(json!({"ok": true})) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok, json!({"ok": true}));
+    }
+
+    #[test]
+    fn zeroizing_json_wipes_nested_strings_and_keys_on_drop() {
+        let mut arr_val = json!(["nested-secret", 123]);
+        zeroize_json_strings(&mut arr_val);
+        assert_eq!(arr_val[0], json!(""));
+        assert_eq!(arr_val[1], json!(123));
+
+        let mut obj_val = json!({
+            "key-secret": "val-secret",
+            "arr": ["nested-secret", 123]
+        });
+        zeroize_json_strings(&mut obj_val);
+        assert!(obj_val.as_object().unwrap().is_empty());
+    }
+}
