@@ -922,6 +922,14 @@ impl UpstreamSupervisor {
         }
     }
 
+    pub fn invalidate_all_caches(&self) {
+        let mut instances = lock_unpoisoned(&self.instances);
+        for inst in instances.values_mut() {
+            inst.capabilities = ServerCapabilitiesCache::default();
+            inst.capabilities_stale = true;
+        }
+    }
+
     #[must_use]
     pub fn status_snapshots(&self, config: &Config) -> Vec<ServerStatusSnapshot> {
         let health = lock_unpoisoned(&self.health);

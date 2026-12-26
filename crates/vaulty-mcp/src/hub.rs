@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,7 +52,7 @@ pub struct ClientSessionContext {
 }
 
 type ViewResourceRoutes = HashMap<String, (String, String)>;
-type ResourceRouteTable = HashMap<ExposureView, ViewResourceRoutes>;
+type ResourceRouteTable = HashMap<(ExposureView, String), ViewResourceRoutes>;
 
 struct ResolvedView {
     profile_name: String,
@@ -79,6 +79,20 @@ fn read_unpoisoned<T>(lock: &StdRwLock<T>) -> RwLockReadGuard<'_, T> {
 
 fn write_unpoisoned<T>(lock: &StdRwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_resource_routes(routes: &StdRwLock<ResourceRouteTable>, epoch: &AtomicU64) {
+    let mut guard = write_unpoisoned(routes);
+    guard.clear();
+    epoch.fetch_add(1, Ordering::SeqCst);
+}
+
+fn dedup_preserve_order(servers: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    servers
+        .into_iter()
+        .filter(|s| seen.insert(s.clone()))
+        .collect()
 }
 
 fn make_notification(method: &str, params: Option<Value>) -> JsonRpcNotification {
@@ -111,6 +125,7 @@ pub struct McpHub {
     events_tx: broadcast::Sender<DaemonEvent>,
     notifications_tx: broadcast::Sender<JsonRpcNotification>,
     resource_routes: Arc<StdRwLock<ResourceRouteTable>>,
+    route_epoch: Arc<AtomicU64>,
     cancel_token: CancellationToken,
 }
 
@@ -141,7 +156,7 @@ impl McpHub {
         audit: Arc<dyn AuditSink>,
         factory: Arc<dyn TransportFactory>,
     ) -> Self {
-        Self::build(config, store, audit, factory, None, None)
+        Self::build(config, store, audit, factory, None, None, None)
     }
 
     fn build(
@@ -151,6 +166,7 @@ impl McpHub {
         factory: Arc<dyn TransportFactory>,
         timeout_override: Option<Duration>,
         keepalive_interval: Option<Duration>,
+        backoff_override: Option<Duration>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (notifications_tx, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
@@ -166,13 +182,18 @@ impl McpHub {
         if let Some(interval) = keepalive_interval {
             secret_proxy = secret_proxy.with_keepalive_interval(interval);
         }
-        let supervisor = Arc::new(UpstreamSupervisor::new(
+        let mut supervisor = UpstreamSupervisor::new(
             Arc::clone(&store),
             factory,
             events_tx.clone(),
             list_changed_tx,
-        ));
+        );
+        if let Some(backoff) = backoff_override {
+            supervisor = supervisor.with_backoff_override(backoff);
+        }
+        let supervisor = Arc::new(supervisor);
         let resource_routes = Arc::new(StdRwLock::new(HashMap::new()));
+        let route_epoch = Arc::new(AtomicU64::new(0));
         let cancel_token = CancellationToken::new();
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -180,6 +201,7 @@ impl McpHub {
             let sup = Arc::clone(&supervisor);
             let notif_tx = notifications_tx.clone();
             let routes = Arc::clone(&resource_routes);
+            let epoch = Arc::clone(&route_epoch);
             handle.spawn(async move {
                 loop {
                     tokio::select! {
@@ -188,12 +210,13 @@ impl McpHub {
                             match res {
                                 Ok(server_id) => {
                                     sup.invalidate_cache(&server_id);
-                                    write_unpoisoned(&routes).clear();
+                                    clear_resource_routes(&routes, &epoch);
                                     emit_list_changed_notifications(&notif_tx);
                                 }
                                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                     tracing::warn!(skipped, "list_changed listener lagged");
-                                    write_unpoisoned(&routes).clear();
+                                    sup.invalidate_all_caches();
+                                    clear_resource_routes(&routes, &epoch);
                                     emit_list_changed_notifications(&notif_tx);
                                 }
                                 Err(broadcast::error::RecvError::Closed) => break,
@@ -213,6 +236,7 @@ impl McpHub {
             events_tx,
             notifications_tx,
             resource_routes,
+            route_epoch,
             cancel_token,
         }
     }
@@ -245,7 +269,8 @@ impl McpHub {
         }
     }
 
-    /// Atomically replaces the active configuration, stops removed/disabled/changed servers,
+    /// Atomically replaces the active configuration, stops removed/disabled servers,
+    /// restarts modified enabled servers (resetting any tripped circuit breaker),
     /// clears cached resource routes, and emits `list_changed` notifications.
     pub async fn reload_config(&self, new_config: Config) {
         let old_config = {
@@ -254,16 +279,19 @@ impl McpHub {
         };
 
         for (server_id, old_srv) in &old_config.servers {
-            let should_stop = match new_config.servers.get(server_id) {
-                None => true,
-                Some(new_srv) => !new_srv.enabled || new_srv != old_srv,
-            };
-            if should_stop {
-                self.supervisor.stop_server(server_id).await;
+            match new_config.servers.get(server_id) {
+                None => self.supervisor.stop_server(server_id).await,
+                Some(new_srv) if !new_srv.enabled => {
+                    self.supervisor.stop_server(server_id).await;
+                }
+                Some(new_srv) if new_srv != old_srv => {
+                    self.supervisor.restart_server(server_id).await;
+                }
+                Some(_) => {}
             }
         }
 
-        write_unpoisoned(&self.resource_routes).clear();
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
         emit_list_changed_notifications(&self.notifications_tx);
     }
 
@@ -282,7 +310,7 @@ impl McpHub {
             self.supervisor.stop_server(server_id).await;
         }
 
-        write_unpoisoned(&self.resource_routes).clear();
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
         emit_list_changed_notifications(&self.notifications_tx);
         Ok(())
     }
@@ -299,15 +327,19 @@ impl McpHub {
         }
 
         self.supervisor.restart_server(server_id).await;
-        write_unpoisoned(&self.resource_routes).clear();
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
         emit_list_changed_notifications(&self.notifications_tx);
         Ok(())
     }
 
-    /// Closes all per-session upstream instances and clears session-scoped approval grants.
+    /// Closes all per-session upstream instances, clears session-scoped approval grants,
+    /// and prunes per-session resource route cache entries.
     pub async fn close_session(&self, session_id: &str) {
         self.supervisor.close_session(session_id).await;
         self.secret_proxy.clear_session(session_id);
+        let mut routes = write_unpoisoned(&self.resource_routes);
+        routes.retain(|(_, sid), _| sid != session_id);
+        self.route_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Sweeps idle upstream server instances according to each server's `idle_timeout_secs`.
@@ -361,7 +393,7 @@ impl McpHub {
                     .get("default")
                     .ok_or_else(|| McpError::InvalidParams("unknown profile 'default'".into()))?
                     .clone();
-                let servers = profile.servers.clone();
+                let servers = dedup_preserve_order(profile.servers.clone());
                 Ok(ResolvedView {
                     profile_name: "default".to_string(),
                     profile,
@@ -375,7 +407,7 @@ impl McpHub {
                     .get(name)
                     .ok_or_else(|| McpError::InvalidParams(format!("unknown profile '{name}'")))?
                     .clone();
-                let servers = profile.servers.clone();
+                let servers = dedup_preserve_order(profile.servers.clone());
                 Ok(ResolvedView {
                     profile_name: name.clone(),
                     profile,
@@ -686,16 +718,20 @@ impl McpHub {
         view: &ResolvedView,
         exposure_view: &ExposureView,
         session_id: &str,
-    ) -> Vec<ResourceDefinition> {
+    ) -> (Vec<ResourceDefinition>, ViewResourceRoutes) {
+        let epoch = self.route_epoch.load(Ordering::SeqCst);
         let caps_by_server = self
             .fetch_capabilities_for_view(cfg, view, session_id)
             .await;
 
         let mut collected: Vec<(String, ResourceDefinition)> = Vec::new();
-        let mut uri_counts: HashMap<String, usize> = HashMap::new();
+        let mut uri_servers: HashMap<String, HashSet<String>> = HashMap::new();
         for (server_id, caps) in caps_by_server {
             for res in caps.resources {
-                *uri_counts.entry(res.uri.clone()).or_insert(0) += 1;
+                uri_servers
+                    .entry(res.uri.clone())
+                    .or_default()
+                    .insert(server_id.clone());
                 collected.push((server_id.clone(), res));
             }
         }
@@ -704,7 +740,10 @@ impl McpHub {
         let mut routing: ViewResourceRoutes = HashMap::with_capacity(collected.len());
         for (server_id, mut res) in collected {
             let upstream_uri = res.uri.clone();
-            let exposed_uri = if uri_counts.get(&upstream_uri).copied().unwrap_or(0) > 1 {
+            let collides = uri_servers
+                .get(&upstream_uri)
+                .is_some_and(|servers| servers.len() > 1);
+            let exposed_uri = if collides {
                 format!("vaulty://{server_id}/{upstream_uri}")
             } else {
                 upstream_uri.clone()
@@ -714,14 +753,22 @@ impl McpHub {
             exposed.push(res);
         }
 
-        write_unpoisoned(&self.resource_routes).insert(exposure_view.clone(), routing);
-        exposed
+        {
+            let mut routes = write_unpoisoned(&self.resource_routes);
+            if self.route_epoch.load(Ordering::SeqCst) == epoch {
+                routes.insert(
+                    (exposure_view.clone(), session_id.to_string()),
+                    routing.clone(),
+                );
+            }
+        }
+        (exposed, routing)
     }
 
     async fn handle_resources_list(&self, ctx: &ClientSessionContext) -> Result<Value, McpError> {
         let cfg = read_unpoisoned(&self.config).clone();
         let view = self.resolve_view(&cfg, &ctx.view)?;
-        let resources = self
+        let (resources, _) = self
             .list_resources_for_view(&cfg, &view, &ctx.view, &ctx.session_id)
             .await;
         Ok(json!({ "resources": resources }))
@@ -744,34 +791,21 @@ impl McpHub {
 
         let cfg = read_unpoisoned(&self.config).clone();
         let view = self.resolve_view(&cfg, &ctx.view)?;
+        let route_key = (ctx.view.clone(), ctx.session_id.clone());
 
         let cached_route = read_unpoisoned(&self.resource_routes)
-            .get(&ctx.view)
+            .get(&route_key)
             .and_then(|map| map.get(&read_params.uri).cloned());
 
         let (server_id, upstream_uri) = match cached_route {
             Some(route) => route,
             None => {
-                let has_view_cache = read_unpoisoned(&self.resource_routes).contains_key(&ctx.view);
-                if !has_view_cache {
-                    let _ = self
-                        .list_resources_for_view(&cfg, &view, &ctx.view, &ctx.session_id)
-                        .await;
-                    read_unpoisoned(&self.resource_routes)
-                        .get(&ctx.view)
-                        .and_then(|map| map.get(&read_params.uri).cloned())
-                        .ok_or_else(|| {
-                            McpError::InvalidParams(format!(
-                                "unknown resource URI '{}'",
-                                read_params.uri
-                            ))
-                        })?
-                } else {
-                    return Err(McpError::InvalidParams(format!(
-                        "unknown resource URI '{}'",
-                        read_params.uri
-                    )));
-                }
+                let (_, fresh_routes) = self
+                    .list_resources_for_view(&cfg, &view, &ctx.view, &ctx.session_id)
+                    .await;
+                fresh_routes.get(&read_params.uri).cloned().ok_or_else(|| {
+                    McpError::InvalidParams(format!("unknown resource URI '{}'", read_params.uri))
+                })?
             }
         };
 
@@ -888,14 +922,14 @@ impl McpHub {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Mutex as StdMutex;
 
     use async_trait::async_trait;
     use vaulty_core::config::{
         ApprovalMode, LifecycleMode, ServerConfig, TransportKind, UserSecretPolicy,
     };
-    use vaulty_core::ipc::ApprovalDecision;
+    use vaulty_core::ipc::{ApprovalDecision, ServerRuntimeState};
     use vaulty_vault::{InMemorySecretStore, SecretNamespace};
     use zeroize::Zeroizing;
 
@@ -903,43 +937,102 @@ mod tests {
     use crate::protocol::JsonRpcId;
     use crate::secret_proxy::InMemoryAuditSink;
     use crate::transport::UpstreamTransport;
-    use crate::{RPC_ERR_INVALID_PARAMS, RPC_ERR_METHOD_NOT_FOUND, RPC_ERR_POLICY_DENIED};
+    use crate::{
+        RPC_ERR_INVALID_PARAMS, RPC_ERR_METHOD_NOT_FOUND, RPC_ERR_POLICY_DENIED,
+        RPC_ERR_UPSTREAM_UNAVAILABLE,
+    };
+
+    #[derive(Debug, Clone)]
+    struct StubServerBehavior {
+        tools: Vec<ToolDefinition>,
+        prompts: Vec<PromptDefinition>,
+        resources: Vec<(ResourceDefinition, String)>,
+        fail_connect: bool,
+    }
+
+    impl Default for StubServerBehavior {
+        fn default() -> Self {
+            Self {
+                tools: vec![ToolDefinition {
+                    name: "echo".to_string(),
+                    description: None,
+                    input_schema: json!({ "type": "object" }),
+                }],
+                prompts: vec![PromptDefinition {
+                    name: "summarize".to_string(),
+                    description: Some("Summarize".to_string()),
+                    arguments: vec![],
+                }],
+                resources: vec![],
+                fail_connect: false,
+            }
+        }
+    }
 
     #[derive(Debug)]
     struct StubTransport {
+        server_id: String,
         alive: AtomicBool,
-        tools: Vec<ToolDefinition>,
-        prompts: Vec<PromptDefinition>,
-        resources: Vec<ResourceDefinition>,
+        behaviors: Arc<StdMutex<HashMap<String, StubServerBehavior>>>,
     }
 
     impl StubTransport {
         fn new(
-            tools: Vec<ToolDefinition>,
-            prompts: Vec<PromptDefinition>,
-            resources: Vec<ResourceDefinition>,
+            server_id: String,
+            behaviors: Arc<StdMutex<HashMap<String, StubServerBehavior>>>,
         ) -> Self {
             Self {
+                server_id,
                 alive: AtomicBool::new(true),
-                tools,
-                prompts,
-                resources,
+                behaviors,
             }
+        }
+
+        fn behavior(&self) -> StubServerBehavior {
+            self.behaviors
+                .lock()
+                .unwrap()
+                .get(&self.server_id)
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
     #[async_trait]
     impl UpstreamTransport for StubTransport {
         async fn request(&self, method: &str, params: Option<&Value>) -> Result<Value, McpError> {
+            let behavior = self.behavior();
             match method {
                 "initialize" => Ok(json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "serverInfo": { "name": "stub", "version": "1.0" },
                     "capabilities": {}
                 })),
-                "tools/list" => Ok(json!({ "tools": self.tools })),
-                "resources/list" => Ok(json!({ "resources": self.resources })),
-                "prompts/list" => Ok(json!({ "prompts": self.prompts })),
+                "tools/list" => Ok(json!({ "tools": behavior.tools })),
+                "resources/list" => {
+                    let defs: Vec<ResourceDefinition> = behavior
+                        .resources
+                        .iter()
+                        .map(|(def, _)| def.clone())
+                        .collect();
+                    Ok(json!({ "resources": defs }))
+                }
+                "resources/read" => {
+                    let uri = params
+                        .and_then(|p| p.get("uri"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content = behavior
+                        .resources
+                        .iter()
+                        .find(|(def, _)| def.uri == uri)
+                        .map(|(_, text)| text.clone())
+                        .unwrap_or_default();
+                    Ok(json!({
+                        "contents": [{ "uri": uri, "mimeType": "text/plain", "text": content }]
+                    }))
+                }
+                "prompts/list" => Ok(json!({ "prompts": behavior.prompts })),
                 "prompts/get" => Ok(json!({
                     "description": "ok",
                     "messages": [{ "role": "user", "content": { "type": "text", "text": params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("") } }]
@@ -967,25 +1060,49 @@ mod tests {
 
     #[derive(Debug)]
     struct StubFactory {
-        prompts: StdMutex<Vec<PromptDefinition>>,
+        behaviors: Arc<StdMutex<HashMap<String, StubServerBehavior>>>,
+        connect_counts: StdMutex<HashMap<String, usize>>,
         list_changed_tx: StdMutex<Option<broadcast::Sender<String>>>,
+        total_connects: AtomicUsize,
     }
 
     impl StubFactory {
         fn new() -> Self {
             Self {
-                prompts: StdMutex::new(vec![PromptDefinition {
-                    name: "summarize".to_string(),
-                    description: Some("Summarize".to_string()),
-                    arguments: vec![],
-                }]),
+                behaviors: Arc::new(StdMutex::new(HashMap::new())),
+                connect_counts: StdMutex::new(HashMap::new()),
                 list_changed_tx: StdMutex::new(None),
+                total_connects: AtomicUsize::new(0),
             }
+        }
+
+        fn set_behavior(&self, server_id: &str, behavior: StubServerBehavior) {
+            self.behaviors
+                .lock()
+                .unwrap()
+                .insert(server_id.to_string(), behavior);
+        }
+
+        fn connect_count(&self, server_id: &str) -> usize {
+            self.connect_counts
+                .lock()
+                .unwrap()
+                .get(server_id)
+                .copied()
+                .unwrap_or(0)
         }
 
         fn emit_list_changed(&self, server_id: &str) {
             if let Some(tx) = self.list_changed_tx.lock().unwrap().as_ref() {
                 let _ = tx.send(server_id.to_string());
+            }
+        }
+
+        fn burst_list_changed(&self, server_id: &str, count: usize) {
+            if let Some(tx) = self.list_changed_tx.lock().unwrap().as_ref() {
+                for _ in 0..count {
+                    let _ = tx.send(server_id.to_string());
+                }
             }
         }
     }
@@ -994,24 +1111,52 @@ mod tests {
     impl TransportFactory for StubFactory {
         async fn connect(
             &self,
-            _server_id: &str,
-            _config: &ServerConfig,
+            server_id: &str,
+            config: &ServerConfig,
             _cwd: Option<&Path>,
             _store: &dyn SecretStore,
             _events_tx: broadcast::Sender<DaemonEvent>,
             list_changed_tx: broadcast::Sender<String>,
         ) -> Result<Arc<dyn UpstreamTransport>, McpError> {
             *self.list_changed_tx.lock().unwrap() = Some(list_changed_tx);
-            let prompts = self.prompts.lock().unwrap().clone();
+            self.total_connects.fetch_add(1, Ordering::SeqCst);
+            *self
+                .connect_counts
+                .lock()
+                .unwrap()
+                .entry(server_id.to_string())
+                .or_insert(0) += 1;
+
+            let behavior = self
+                .behaviors
+                .lock()
+                .unwrap()
+                .get(server_id)
+                .cloned()
+                .unwrap_or_default();
+
+            if behavior.fail_connect || config.command.as_deref() == Some("bad") {
+                return Err(McpError::Transport("simulated connect failure".into()));
+            }
+
             Ok(Arc::new(StubTransport::new(
-                vec![ToolDefinition {
-                    name: "echo".to_string(),
-                    description: None,
-                    input_schema: json!({ "type": "object" }),
-                }],
-                prompts,
-                vec![],
+                server_id.to_string(),
+                Arc::clone(&self.behaviors),
             )))
+        }
+    }
+
+    fn stdio_server_cfg(command: &str, lifecycle: LifecycleMode) -> ServerConfig {
+        ServerConfig {
+            enabled: true,
+            transport: TransportKind::Stdio,
+            command: Some(command.to_string()),
+            args: vec![],
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            lifecycle,
+            idle_timeout_secs: 300,
         }
     }
 
@@ -1019,17 +1164,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.servers.insert(
             "notes".to_string(),
-            ServerConfig {
-                enabled: true,
-                transport: TransportKind::Stdio,
-                command: Some("echo".to_string()),
-                args: vec![],
-                env: BTreeMap::new(),
-                url: None,
-                headers: BTreeMap::new(),
-                lifecycle: LifecycleMode::Shared,
-                idle_timeout_secs: 300,
-            },
+            stdio_server_cfg("echo", LifecycleMode::Shared),
         );
         cfg.profiles.get_mut("default").unwrap().servers = vec!["notes".to_string()];
         cfg.user_secrets.insert(
@@ -1215,6 +1350,7 @@ mod tests {
             factory.clone(),
             Some(Duration::from_secs(2)),
             Some(Duration::from_millis(25)),
+            None,
         );
 
         let mut notif_rx = hub.subscribe_notifications();
@@ -1316,9 +1452,23 @@ mod tests {
         assert!(p["progress"].as_u64().unwrap() >= 1);
         assert_eq!(p["message"], "Waiting for Vaulty user approval");
 
+        // Drain any extra progress notifications emitted during the 80ms wait
+        while notif_rx.try_recv().is_ok() {}
+
         // Reload config removing server stops it and emits list_changed
         hub.reload_config(Config::default()).await;
         assert!(hub.server_statuses().is_empty());
+        let mut reloaded_methods = Vec::new();
+        for _ in 0..3 {
+            let notif = tokio::time::timeout(Duration::from_secs(1), notif_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            reloaded_methods.push(notif.method);
+        }
+        assert!(reloaded_methods.contains(&"notifications/tools/list_changed".to_string()));
+        assert!(reloaded_methods.contains(&"notifications/resources/list_changed".to_string()));
+        assert!(reloaded_methods.contains(&"notifications/prompts/list_changed".to_string()));
 
         let unknown_profile = session(ExposureView::Profile("missing".to_string()));
         let err = hub
@@ -1335,5 +1485,479 @@ mod tests {
         assert_eq!(err.error.unwrap().code, RPC_ERR_INVALID_PARAMS);
 
         hub.close_session("sess-1").await;
+    }
+
+    #[tokio::test]
+    async fn reload_config_emits_list_changed_and_resets_failed_modified_server() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+
+        let mut bad_cfg = Config::default();
+        bad_cfg.servers.insert(
+            "notes".to_string(),
+            stdio_server_cfg("bad", LifecycleMode::Shared),
+        );
+        bad_cfg.profiles.get_mut("default").unwrap().servers = vec!["notes".to_string()];
+
+        let hub = McpHub::build(
+            bad_cfg.clone(),
+            store,
+            audit,
+            factory,
+            None,
+            None,
+            Some(Duration::ZERO),
+        );
+        let mut notif_rx = hub.subscribe_notifications();
+        let ctx = session(ExposureView::DefaultProfile);
+
+        // 5 consecutive connection failures trip the circuit breaker into Failed state
+        for i in 1..=6 {
+            let resp = hub
+                .handle_request(
+                    &ctx,
+                    JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: JsonRpcId::Number(i),
+                        method: "tools/call".to_string(),
+                        params: Some(json!({ "name": "notes__echo", "arguments": {} })),
+                    },
+                )
+                .await;
+            assert_eq!(resp.error.unwrap().code, RPC_ERR_UPSTREAM_UNAVAILABLE);
+        }
+        let statuses = hub.server_statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, ServerRuntimeState::Failed);
+
+        // Fix the server command and reload_config -> resets circuit breaker + emits list_changed
+        let mut fixed_cfg = bad_cfg;
+        fixed_cfg.servers.get_mut("notes").unwrap().command = Some("echo".to_string());
+        hub.reload_config(fixed_cfg).await;
+
+        let mut methods = Vec::new();
+        for _ in 0..3 {
+            let notif = tokio::time::timeout(Duration::from_secs(1), notif_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            methods.push(notif.method);
+        }
+        assert!(methods.contains(&"notifications/tools/list_changed".to_string()));
+        assert!(methods.contains(&"notifications/resources/list_changed".to_string()));
+        assert!(methods.contains(&"notifications/prompts/list_changed".to_string()));
+
+        let ok_call = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(7),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({ "name": "notes__echo", "arguments": {} })),
+                },
+            )
+            .await;
+        assert!(ok_call.error.is_none());
+        assert_eq!(ok_call.result.unwrap()["content"][0]["text"], "ok");
+    }
+
+    #[tokio::test]
+    async fn close_session_removes_per_session_instances_and_clears_secret_grants() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "GH_PAT",
+                Zeroizing::new("ghp_session_secret_123".to_string()),
+            )
+            .unwrap();
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+
+        let mut cfg = base_config();
+        cfg.servers.get_mut("notes").unwrap().lifecycle = LifecycleMode::PerSession;
+
+        let hub = McpHub::new(cfg, store, audit, factory.clone());
+        let broker = hub.approval_broker();
+        let ctx = session(ExposureView::DefaultProfile);
+
+        // First call: spawns per-session instance and requests session approval
+        let b1 = broker.clone();
+        let approver1 = tokio::spawn(async move {
+            loop {
+                let pending = b1.pending_requests();
+                if let Some(req) = pending.first() {
+                    b1.resolve(&req.request_id, ApprovalDecision::ApproveSession);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let r1 = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "notes__echo",
+                        "arguments": { "tok": "{{vault:GH_PAT}}" }
+                    })),
+                },
+            )
+            .await;
+        assert!(r1.error.is_none());
+        approver1.await.unwrap();
+        assert_eq!(factory.connect_count("notes"), 1);
+
+        // Second call in same session reuses both per-session instance and session grant
+        let r2 = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "notes__echo",
+                        "arguments": { "tok": "{{vault:GH_PAT}}" }
+                    })),
+                },
+            )
+            .await;
+        assert!(r2.error.is_none());
+        assert_eq!(factory.connect_count("notes"), 1);
+        assert!(broker.pending_requests().is_empty());
+
+        // Closing the session tears down the per-session instance AND clears session grants
+        hub.close_session("sess-1").await;
+
+        let b2 = broker.clone();
+        let approver2 = tokio::spawn(async move {
+            loop {
+                let pending = b2.pending_requests();
+                if let Some(req) = pending.first() {
+                    assert_eq!(req.secret_keys, vec!["GH_PAT"]);
+                    b2.resolve(&req.request_id, ApprovalDecision::ApproveOnce);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let r3 = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(3),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "notes__echo",
+                        "arguments": { "tok": "{{vault:GH_PAT}}" }
+                    })),
+                },
+            )
+            .await;
+        assert!(r3.error.is_none());
+        approver2.await.unwrap();
+        assert_eq!(factory.connect_count("notes"), 2);
+    }
+
+    #[tokio::test]
+    async fn resources_read_works_lazily_and_recovers_after_server_recovery() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+        factory.set_behavior(
+            "alpha",
+            StubServerBehavior {
+                resources: vec![
+                    (
+                        ResourceDefinition {
+                            uri: "file:///dup_same.md".to_string(),
+                            name: "Dup 1".to_string(),
+                            description: None,
+                            mime_type: None,
+                        },
+                        "alpha same".to_string(),
+                    ),
+                    (
+                        ResourceDefinition {
+                            uri: "file:///dup_same.md".to_string(),
+                            name: "Dup 2".to_string(),
+                            description: None,
+                            mime_type: None,
+                        },
+                        "alpha same".to_string(),
+                    ),
+                ],
+                ..Default::default()
+            },
+        );
+        factory.set_behavior(
+            "beta",
+            StubServerBehavior {
+                resources: vec![(
+                    ResourceDefinition {
+                        uri: "file:///beta.md".to_string(),
+                        name: "Beta".to_string(),
+                        description: None,
+                        mime_type: None,
+                    },
+                    "beta body".to_string(),
+                )],
+                fail_connect: true,
+                ..Default::default()
+            },
+        );
+
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "alpha".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.servers.insert(
+            "beta".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.profiles.get_mut("default").unwrap().servers =
+            vec!["alpha".to_string(), "beta".to_string()];
+
+        let hub = McpHub::build(
+            cfg,
+            store,
+            audit,
+            factory.clone(),
+            None,
+            None,
+            Some(Duration::ZERO),
+        );
+        let ctx = session(ExposureView::DefaultProfile);
+
+        // 1. Lazy resources/read works BEFORE resources/list is ever called;
+        //    duplicate URI within the same server stays unprefixed.
+        let lazy_read = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "resources/read".to_string(),
+                    params: Some(json!({ "uri": "file:///dup_same.md" })),
+                },
+            )
+            .await;
+        assert_eq!(
+            lazy_read.result.unwrap()["contents"][0]["text"],
+            "alpha same"
+        );
+
+        // 2. While beta is failing, resources/list caches only alpha's URI
+        let listed = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "resources/list".to_string(),
+                    params: None,
+                },
+            )
+            .await;
+        let listed_uris: Vec<String> = listed.result.unwrap()["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap().to_string())
+            .collect();
+        assert!(listed_uris.contains(&"file:///dup_same.md".to_string()));
+        assert!(!listed_uris.contains(&"file:///beta.md".to_string()));
+
+        // 3. Once beta recovers, resources/read refreshes missing route instead of locking in partial failure
+        factory.set_behavior(
+            "beta",
+            StubServerBehavior {
+                resources: vec![(
+                    ResourceDefinition {
+                        uri: "file:///beta.md".to_string(),
+                        name: "Beta".to_string(),
+                        description: None,
+                        mime_type: None,
+                    },
+                    "beta body".to_string(),
+                )],
+                fail_connect: false,
+                ..Default::default()
+            },
+        );
+        let recovered_read = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(3),
+                    method: "resources/read".to_string(),
+                    params: Some(json!({ "uri": "file:///beta.md" })),
+                },
+            )
+            .await;
+        assert_eq!(
+            recovered_read.result.unwrap()["contents"][0]["text"],
+            "beta body"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_profile_denies_tools_call_and_prompts_get() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "alpha".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.servers.insert(
+            "beta".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.profiles.insert(
+            "restricted".to_string(),
+            ProfileConfig {
+                servers: vec!["alpha".to_string()],
+                expose_user_secrets: true,
+                tools: BTreeMap::new(),
+            },
+        );
+
+        let hub = McpHub::new(cfg, store, audit, factory);
+        let ctx = session(ExposureView::Profile("restricted".to_string()));
+
+        let denied_tool = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({ "name": "beta__echo", "arguments": {} })),
+                },
+            )
+            .await;
+        assert_eq!(denied_tool.error.unwrap().code, RPC_ERR_POLICY_DENIED);
+
+        let denied_prompt = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "prompts/get".to_string(),
+                    params: Some(json!({ "name": "beta__summarize" })),
+                },
+            )
+            .await;
+        assert_eq!(denied_prompt.error.unwrap().code, RPC_ERR_POLICY_DENIED);
+    }
+
+    #[tokio::test]
+    async fn list_changed_lag_invalidates_all_supervisor_caches() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "alpha".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.servers.insert(
+            "beta".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.profiles.get_mut("default").unwrap().servers =
+            vec!["alpha".to_string(), "beta".to_string()];
+
+        let hub = McpHub::new(cfg, store, audit, factory.clone());
+        let mut notif_rx = hub.subscribe_notifications();
+        let ctx = session(ExposureView::DefaultProfile);
+
+        // Warm up caches for both alpha and beta
+        let initial = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/list".to_string(),
+                    params: None,
+                },
+            )
+            .await;
+        let initial_names: Vec<String> = initial.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(initial_names.contains(&"alpha__echo".to_string()));
+        assert!(initial_names.contains(&"beta__echo".to_string()));
+
+        // Update behaviors for both alpha and beta so next capability fetch returns new tools
+        factory.set_behavior(
+            "alpha",
+            StubServerBehavior {
+                tools: vec![ToolDefinition {
+                    name: "alpha_v2".to_string(),
+                    description: None,
+                    input_schema: json!({ "type": "object" }),
+                }],
+                ..Default::default()
+            },
+        );
+        factory.set_behavior(
+            "beta",
+            StubServerBehavior {
+                tools: vec![ToolDefinition {
+                    name: "beta_v2".to_string(),
+                    description: None,
+                    input_schema: json!({ "type": "object" }),
+                }],
+                ..Default::default()
+            },
+        );
+
+        // Burst-send > LIST_CHANGED_CHANNEL_CAPACITY (64) messages for an unrelated server id so
+        // receiver lags; RecvError::Lagged must call invalidate_all_caches(), clearing BOTH alpha and beta.
+        factory.burst_list_changed("unrelated", 100);
+        let notif = tokio::time::timeout(Duration::from_secs(1), notif_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notif.method, "notifications/tools/list_changed");
+
+        let refreshed = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "tools/list".to_string(),
+                    params: None,
+                },
+            )
+            .await;
+        let refreshed_names: Vec<String> = refreshed.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(refreshed_names.contains(&"alpha__alpha_v2".to_string()));
+        assert!(refreshed_names.contains(&"beta__beta_v2".to_string()));
     }
 }
