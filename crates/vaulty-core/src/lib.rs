@@ -1,5 +1,6 @@
 pub mod config;
 pub mod error;
+pub mod ipc;
 pub mod paths;
 pub mod policy;
 
