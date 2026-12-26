@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use vaulty_clients::{
     all_builtin_connectors, detect_installed_clients, find_connector, generic_connector,
-    import_from_clients, ClientError, ClientKind, ConfigFormat, DetectedClient,
+    import_from_clients, sanitize_server_name, ClientError, ClientKind, ConfigFormat,
+    DetectedClient,
 };
 use vaulty_core::config::{
     ClientBinding, ClientTransportKind, Config, ExposureMode, TransportKind,
@@ -835,4 +836,180 @@ http_headers = { Authorization = "Bearer api_secret_222" }
     let generic_summary = import_from_clients(&generic_detected, &mut cfg, &store).unwrap();
     assert_eq!(generic_summary.imported_servers, vec!["extra"]);
     assert!(cfg.servers.contains_key("extra"));
+}
+
+#[test]
+fn import_sanitizes_server_names_and_skips_invalid_servers_without_orphan_secrets() {
+    assert_eq!(sanitize_server_name("my:ns/srv\\v1 2"), "my-ns-srv-v1-2");
+    assert_eq!(sanitize_server_name("foo___bar"), "foo-bar");
+    assert_eq!(sanitize_server_name("__vaulty__"), "srv-vaulty");
+    assert_eq!(sanitize_server_name(":::_"), "srv-");
+    assert_eq!(sanitize_server_name("remote_api"), "remote_api");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("client.json");
+    fs::write(
+        &cfg_path,
+        r#"{
+  "mcpServers": {
+    "acme:prod/api\\v1": {
+      "command": "npx",
+      "args": ["acme-mcp"],
+      "env": { "API_KEY": "valid_secret" }
+    },
+    "broken_stdio": {
+      "command": "   ",
+      "env": { "API_KEY": "must_not_leak_to_store" }
+    },
+    "broken_remote": {
+      "url": "ftp://invalid.example.com/mcp",
+      "headers": { "Authorization": "Bearer also_must_not_leak" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let detected = vec![DetectedClient {
+        kind: ClientKind::Generic,
+        id: "generic".into(),
+        display_name: "Generic JSON".into(),
+        config_path: cfg_path,
+        exists: true,
+        preferred_transport: ClientTransportKind::Http,
+    }];
+
+    let store = InMemorySecretStore::unlocked();
+    let mut cfg = Config::default();
+    let summary = import_from_clients(&detected, &mut cfg, &store).unwrap();
+
+    assert_eq!(summary.imported_servers, vec!["acme-prod-api-v1"]);
+    assert_eq!(summary.errors.len(), 2);
+    assert_eq!(
+        summary.migrated_secret_keys,
+        vec!["acme-prod-api-v1_api_key"]
+    );
+    cfg.validate().unwrap();
+
+    // Only the valid server's secret was written; invalid servers produced zero orphan secrets.
+    let keys = store.list_keys(SecretNamespace::Infra).unwrap();
+    assert_eq!(keys, vec!["acme-prod-api-v1_api_key"]);
+}
+
+#[test]
+fn import_prevents_cross_server_and_existing_infra_secret_collisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("clients.json");
+    // "a" + "B_API_KEY" and "a_b" + "API_KEY" both sanitize to base key "a_b_api_key".
+    fs::write(
+        &cfg_path,
+        r#"{
+  "mcpServers": {
+    "a": {
+      "command": "cmd-a",
+      "env": { "B_API_KEY": "secret_from_a" }
+    },
+    "a_b": {
+      "command": "cmd-ab",
+      "env": { "API_KEY": "secret_from_ab" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let detected = vec![DetectedClient {
+        kind: ClientKind::Generic,
+        id: "generic".into(),
+        display_name: "Generic JSON".into(),
+        config_path: cfg_path,
+        exists: true,
+        preferred_transport: ClientTransportKind::Http,
+    }];
+
+    // Pre-populate store with "a_b_api_key" so imported servers must append _2 and _3!
+    let store = InMemorySecretStore::unlocked();
+    store
+        .set(
+            SecretNamespace::Infra,
+            "a_b_api_key",
+            zeroize::Zeroizing::new("preexisting_secret".into()),
+        )
+        .unwrap();
+
+    let mut cfg = Config::default();
+    let summary = import_from_clients(&detected, &mut cfg, &store).unwrap();
+
+    assert_eq!(summary.imported_servers, vec!["a", "a_b"]);
+    assert_eq!(
+        summary.migrated_secret_keys,
+        vec!["a_b_api_key_2", "a_b_api_key_3"]
+    );
+    assert_eq!(
+        cfg.servers["a"].env.get("B_API_KEY").map(String::as_str),
+        Some("secret://infra/a_b_api_key_2")
+    );
+    assert_eq!(
+        cfg.servers["a_b"].env.get("API_KEY").map(String::as_str),
+        Some("secret://infra/a_b_api_key_3")
+    );
+
+    assert_eq!(
+        &*store.get(SecretNamespace::Infra, "a_b_api_key").unwrap(),
+        "preexisting_secret"
+    );
+    assert_eq!(
+        &*store.get(SecretNamespace::Infra, "a_b_api_key_2").unwrap(),
+        "secret_from_a"
+    );
+    assert_eq!(
+        &*store.get(SecretNamespace::Infra, "a_b_api_key_3").unwrap(),
+        "secret_from_ab"
+    );
+}
+
+#[test]
+fn json_connector_reads_windsurf_server_url_and_gemini_http_url() {
+    let windsurf = find_connector("windsurf").unwrap();
+    let windsurf_servers = windsurf
+        .read_servers(
+            r#"{
+  "mcpServers": {
+    "ws_remote": {
+      "serverUrl": "https://windsurf.example.com/mcp",
+      "headers": { "Authorization": "Bearer ws_tok" }
+    }
+  }
+}"#,
+            &PathBuf::from("/tmp/windsurf/mcp_config.json"),
+        )
+        .unwrap();
+    assert_eq!(windsurf_servers.len(), 1);
+    assert_eq!(windsurf_servers[0].0, "ws_remote");
+    assert_eq!(windsurf_servers[0].1.transport, TransportKind::Http);
+    assert_eq!(
+        windsurf_servers[0].1.url.as_deref(),
+        Some("https://windsurf.example.com/mcp")
+    );
+
+    let gemini = find_connector("gemini_cli").unwrap();
+    let gemini_servers = gemini
+        .read_servers(
+            r#"{
+  "mcpServers": {
+    "gem_remote": {
+      "httpUrl": "https://gemini.example.com/mcp"
+    }
+  }
+}"#,
+            &PathBuf::from("/tmp/gemini/settings.json"),
+        )
+        .unwrap();
+    assert_eq!(gemini_servers.len(), 1);
+    assert_eq!(gemini_servers[0].0, "gem_remote");
+    assert_eq!(gemini_servers[0].1.transport, TransportKind::Http);
+    assert_eq!(
+        gemini_servers[0].1.url.as_deref(),
+        Some("https://gemini.example.com/mcp")
+    );
 }

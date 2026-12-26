@@ -158,16 +158,22 @@ fn parse_json_server(name: &str, value: &Value, path: &Path) -> Result<ServerCon
         }
     };
 
-    let url = match obj.get("url") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(ClientError::ConfigParse {
-                path: path.to_path_buf(),
-                message: format!("server '{name}' field 'url' must be a string"),
-            })
+    let mut url = None;
+    for field in ["url", "serverUrl", "httpUrl"] {
+        match obj.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                url = Some(s.clone());
+                break;
+            }
+            Some(_) => {
+                return Err(ClientError::ConfigParse {
+                    path: path.to_path_buf(),
+                    message: format!("server '{name}' field '{field}' must be a string"),
+                })
+            }
         }
-    };
+    }
 
     let args = parse_string_array(obj, "args", path)?;
     let env = parse_string_map(obj, "env", path)?;

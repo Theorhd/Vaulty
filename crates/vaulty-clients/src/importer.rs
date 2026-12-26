@@ -100,7 +100,7 @@ fn allocate_unique_key(base: &str, used: &mut HashSet<String>) -> String {
     }
 }
 
-fn collect_existing_infra_keys(cfg: &ServerConfig, used: &mut HashSet<String>) {
+pub(crate) fn collect_existing_infra_keys(cfg: &ServerConfig, used: &mut HashSet<String>) {
     let mut scan = |value: &str| {
         if let Ok(keys) = collect_infra_references(value) {
             for k in keys {
@@ -160,14 +160,25 @@ pub fn extract_secrets_from_server(
     server_name: &str,
     server_cfg: &ServerConfig,
 ) -> (ServerConfig, Vec<(String, Zeroizing<String>)>) {
+    let mut used_keys = HashSet::new();
+    extract_secrets_from_server_with_used(server_name, server_cfg, &mut used_keys)
+}
+
+/// Scans a [`ServerConfig`] for plaintext secrets using a caller-supplied set of already-used
+/// `infra` secret keys so cross-server and existing vault keys never collide.
+#[must_use]
+pub fn extract_secrets_from_server_with_used(
+    server_name: &str,
+    server_cfg: &ServerConfig,
+    used_keys: &mut HashSet<String>,
+) -> (ServerConfig, Vec<(String, Zeroizing<String>)>) {
     let mut patched = server_cfg.clone();
     let mut extracted: Vec<(String, Zeroizing<String>)> = Vec::new();
-    let mut used_keys = HashSet::new();
-    collect_existing_infra_keys(server_cfg, &mut used_keys);
+    collect_existing_infra_keys(server_cfg, used_keys);
 
     if let Some(url) = patched.url.as_mut() {
         if let Some((rewritten, key, secret)) =
-            try_extract_url_password(url, server_name, &mut used_keys)
+            try_extract_url_password(url, server_name, used_keys)
         {
             *url = rewritten;
             extracted.push((key, secret));
@@ -176,7 +187,7 @@ pub fn extract_secrets_from_server(
 
     for arg in &mut patched.args {
         if let Some((rewritten, key, secret)) =
-            try_extract_url_password(arg, server_name, &mut used_keys)
+            try_extract_url_password(arg, server_name, used_keys)
         {
             *arg = rewritten;
             extracted.push((key, secret));
@@ -188,7 +199,7 @@ pub fn extract_secrets_from_server(
             continue;
         }
         if let Some((rewritten, key, secret)) =
-            try_extract_url_password(env_val, server_name, &mut used_keys)
+            try_extract_url_password(env_val, server_name, used_keys)
         {
             *env_val = rewritten;
             extracted.push((key, secret));
@@ -196,7 +207,7 @@ pub fn extract_secrets_from_server(
         }
         if is_sensitive_key(env_key) {
             let base_key = sanitize_secret_key(&format!("{server_name}_{env_key}"));
-            let secret_key = allocate_unique_key(&base_key, &mut used_keys);
+            let secret_key = allocate_unique_key(&base_key, used_keys);
             let raw_secret = std::mem::replace(env_val, format!("{INFRA_PREFIX}{secret_key}"));
             extracted.push((secret_key, Zeroizing::new(raw_secret)));
         }
@@ -208,23 +219,27 @@ pub fn extract_secrets_from_server(
         }
         if is_sensitive_key(header_key) {
             let base_key = sanitize_secret_key(&format!("{server_name}_{header_key}"));
-            if header_val.len() >= 7 && header_val[..7].eq_ignore_ascii_case("bearer ") {
-                let token = header_val[7..].trim();
+            if let Some(rest) = header_val
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                .and_then(|_| header_val.get(7..))
+            {
+                let token = rest.trim();
                 if token.is_empty() {
                     continue;
                 }
-                let secret_key = allocate_unique_key(&base_key, &mut used_keys);
+                let secret_key = allocate_unique_key(&base_key, used_keys);
                 let extracted_token = Zeroizing::new(token.to_string());
                 *header_val = format!("Bearer {INFRA_PREFIX}{secret_key}");
                 extracted.push((secret_key, extracted_token));
             } else {
-                let secret_key = allocate_unique_key(&base_key, &mut used_keys);
+                let secret_key = allocate_unique_key(&base_key, used_keys);
                 let raw_secret =
                     std::mem::replace(header_val, format!("{INFRA_PREFIX}{secret_key}"));
                 extracted.push((secret_key, Zeroizing::new(raw_secret)));
             }
         } else if let Some((rewritten, key, secret)) =
-            try_extract_url_password(header_val, server_name, &mut used_keys)
+            try_extract_url_password(header_val, server_name, used_keys)
         {
             *header_val = rewritten;
             extracted.push((key, secret));
@@ -486,6 +501,24 @@ mod tests {
 
         let keys: Vec<&str> = secrets.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["srv_api_key", "srv_api_key_2", "srv_api_key_3"]);
+    }
+
+    #[test]
+    fn extract_secrets_handles_multibyte_utf8_header_without_panicking() {
+        let mut srv = sample_stdio_server();
+        srv.transport = TransportKind::Http;
+        srv.url = Some("https://mcp.example.com/mcp".into());
+        // "éééé" is 8 UTF-8 bytes, so byte index 7 falls inside the 4th character.
+        srv.headers.insert("Authorization".into(), "éééé".into());
+
+        let (patched, secrets) = extract_secrets_from_server("srv", &srv);
+        assert_eq!(
+            patched.headers.get("Authorization").unwrap(),
+            "secret://infra/srv_authorization"
+        );
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].0, "srv_authorization");
+        assert_eq!(&*secrets[0].1, "éééé");
     }
 
     #[test]

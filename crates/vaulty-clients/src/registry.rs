@@ -1,14 +1,16 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use vaulty_core::config::{ClientTransportKind, Config};
+use vaulty_core::config::{ClientTransportKind, Config, ServerConfig, TransportKind};
 use vaulty_core::Platform;
 use vaulty_vault::store::{SecretNamespace, SecretStore};
 
+use crate::importer::collect_existing_infra_keys;
 use crate::{
-    extract_secrets_from_server, ClientConnector, ClientError, ClientKind, DetectedClient,
-    JsonConnector, TomlConnector,
+    extract_secrets_from_server_with_used, ClientConnector, ClientError, ClientKind,
+    DetectedClient, JsonConnector, TomlConnector,
 };
 
 /// File format supported by [`generic_connector`].
@@ -280,6 +282,71 @@ fn is_managed_vaulty_entry(name: &str) -> bool {
     name == "vaulty" || name.starts_with("vaulty-")
 }
 
+/// Sanitizes an imported MCP server name to satisfy `Config::validate()` rules.
+#[must_use]
+pub fn sanitize_server_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '_' {
+            if chars.peek() == Some(&'_') {
+                while chars.peek() == Some(&'_') {
+                    chars.next();
+                }
+                out.push('-');
+            } else {
+                out.push('_');
+            }
+        } else if matches!(ch, ':' | '/' | '\\') || ch.is_whitespace() {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+
+    let trimmed = out.trim_matches(['-', '_']);
+    if trimmed.is_empty() || trimmed == "vaulty" {
+        format!("srv-{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn validate_imported_server(name: &str, server: &ServerConfig) -> Result<(), String> {
+    if name.is_empty()
+        || name == "vaulty"
+        || name.contains(':')
+        || name.contains("__")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "server name '{name}' must be non-empty, not 'vaulty', and cannot contain ':', '__', '/', '\\', or whitespace"
+        ));
+    }
+
+    match server.transport {
+        TransportKind::Stdio => {
+            if server.command.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(format!(
+                    "stdio server '{name}' requires a non-empty 'command'"
+                ));
+            }
+        }
+        TransportKind::Http | TransportKind::Sse => {
+            let url = server.url.as_deref().unwrap_or("").trim();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(format!(
+                    "remote server '{name}' requires an http:// or https:// 'url'"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Imports MCP servers from existing detected client config files into `config`,
 /// extracting plaintext secrets into `SecretNamespace::Infra` inside `store`.
 pub fn import_from_clients(
@@ -288,6 +355,15 @@ pub fn import_from_clients(
     store: &dyn SecretStore,
 ) -> Result<ImportSummary, ClientError> {
     let mut summary = ImportSummary::default();
+    let mut used_keys = HashSet::new();
+    if store.is_unlocked() {
+        for key in store.list_keys(SecretNamespace::Infra)? {
+            used_keys.insert(key);
+        }
+    }
+    for srv in config.servers.values() {
+        collect_existing_infra_keys(srv, &mut used_keys);
+    }
 
     for client in clients {
         if !client.exists {
@@ -324,26 +400,32 @@ pub fn import_from_clients(
                 continue;
             }
 
-            if config.servers.contains_key(&server_name) {
-                summary.skipped_duplicates.push(server_name);
+            let sanitized_name = sanitize_server_name(&server_name);
+            if config.servers.contains_key(&sanitized_name) {
+                summary.skipped_duplicates.push(sanitized_name);
+                continue;
+            }
+
+            if let Err(reason) = validate_imported_server(&sanitized_name, &server_cfg) {
+                summary.errors.push((client.id.clone(), reason));
                 continue;
             }
 
             let (patched_cfg, extracted_secrets) =
-                extract_secrets_from_server(&server_name, &server_cfg);
+                extract_secrets_from_server_with_used(&sanitized_name, &server_cfg, &mut used_keys);
 
             for (key, secret) in extracted_secrets {
                 store.set(SecretNamespace::Infra, &key, secret)?;
                 summary.migrated_secret_keys.push(key);
             }
 
-            config.servers.insert(server_name.clone(), patched_cfg);
+            config.servers.insert(sanitized_name.clone(), patched_cfg);
             if let Some(default_profile) = config.profiles.get_mut("default") {
-                if !default_profile.servers.contains(&server_name) {
-                    default_profile.servers.push(server_name.clone());
+                if !default_profile.servers.contains(&sanitized_name) {
+                    default_profile.servers.push(sanitized_name.clone());
                 }
             }
-            summary.imported_servers.push(server_name);
+            summary.imported_servers.push(sanitized_name);
         }
     }
 
