@@ -13,10 +13,11 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use vaulty_core::config::{ApprovalMode, Config, TunnelDriverKind};
 use vaulty_core::ipc::{
-    CloudClientSummary, DaemonEvent, DaemonStatusSnapshot, IpcRequest, IpcResponse, LogEntryDto,
-    PairingSessionDto, TunnelStatusSnapshot,
+    is_valid_sha256_hex, CloudClientSummary, DaemonEvent, DaemonStatusSnapshot, IpcRequest,
+    IpcResponse, LogEntryDto, PairingSessionDto, TunnelStatusSnapshot,
 };
 use vaulty_core::paths::VaultyPaths;
+use vaulty_core::policy::is_valid_secret_key;
 use vaulty_mcp::dlp::DlpRedactor;
 use vaulty_mcp::protocol::{JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse};
 use vaulty_mcp::secret_proxy::{AuditRecord, JsonlAuditSink};
@@ -53,6 +54,30 @@ pub trait RemoteController: Send + Sync + fmt::Debug {
     fn start_pairing(&self, profile: &str, ttl_secs: u64) -> Result<PairingSessionDto, String>;
     fn list_cloud_clients(&self) -> Vec<CloudClientSummary>;
     fn revoke_cloud_client(&self, client_id: &str) -> Result<bool, String>;
+    fn register_local_token_hash(
+        &self,
+        _client_id: &str,
+        _profile: &str,
+        _token_hash: &str,
+    ) -> Result<(), String> {
+        Err("remote HTTP server is unavailable".to_string())
+    }
+    fn revoke_local_tokens(&self, _client_id: &str) -> Result<usize, String> {
+        Err("remote HTTP server is unavailable".to_string())
+    }
+    fn revoke_local_token_hash(&self, _client_id: &str, _token_hash: &str) -> Result<bool, String> {
+        Err("remote HTTP server is unavailable".to_string())
+    }
+    fn prune_local_tokens(
+        &self,
+        _client_id: &str,
+        _keep_token_hash: &str,
+    ) -> Result<usize, String> {
+        Err("remote HTTP server is unavailable".to_string())
+    }
+    fn revoke_local_http_sessions(&self, _client_id: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn issue_approval_url(&self, _request_id: &str, _ttl_secs: u64) -> Option<String> {
         None
     }
@@ -192,6 +217,43 @@ impl RemoteController for DaemonRemoteController {
             }
         }
         res
+    }
+
+    fn register_local_token_hash(
+        &self,
+        client_id: &str,
+        profile: &str,
+        token_hash: &str,
+    ) -> Result<(), String> {
+        if !self.hub.has_profile(profile) {
+            return Err(format!("unknown profile '{profile}'"));
+        }
+        self.state_store
+            .register_local_token_hash(client_id, profile, token_hash)
+            .map_err(|err| err.to_string())
+    }
+
+    fn revoke_local_tokens(&self, client_id: &str) -> Result<usize, String> {
+        self.state_store
+            .revoke_local_tokens_for_client(client_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn revoke_local_token_hash(&self, client_id: &str, token_hash: &str) -> Result<bool, String> {
+        self.state_store
+            .revoke_local_token_hash(client_id, token_hash)
+            .map_err(|err| err.to_string())
+    }
+
+    fn prune_local_tokens(&self, client_id: &str, keep_token_hash: &str) -> Result<usize, String> {
+        self.state_store
+            .revoke_local_tokens_except(client_id, keep_token_hash)
+            .map_err(|err| err.to_string())
+    }
+
+    fn revoke_local_http_sessions(&self, client_id: &str) -> Vec<String> {
+        self.http_state
+            .revoke_sessions_for_subject(&format!("local:{client_id}"))
     }
 
     fn issue_approval_url(&self, request_id: &str, ttl_secs: u64) -> Option<String> {
@@ -1148,6 +1210,89 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
                 user_secrets,
             })
         }
+        IpcRequest::SetSecret {
+            namespace,
+            key,
+            value,
+        } => {
+            let ns = match parse_secret_namespace(&namespace) {
+                Ok(ns) => ns,
+                Err(resp) => return resp,
+            };
+            if !is_valid_secret_key(&key) {
+                return IpcResponse::error("invalid_params", format!("invalid secret key '{key}'"));
+            }
+            if value.expose().is_empty() {
+                return IpcResponse::error("invalid_params", "secret value must not be empty");
+            }
+            let store = Arc::clone(&state.store);
+            let key_clone = key.clone();
+            let secret = Zeroizing::new(value.expose().to_string());
+            let res = tokio::task::spawn_blocking(move || {
+                store.set(ns, &key_clone, secret)?;
+                Ok::<Arc<DlpRedactor>, VaultError>(build_log_redactor(store.as_ref()))
+            })
+            .await;
+            match res {
+                Ok(Ok(redactor)) => {
+                    if state.store.is_unlocked() {
+                        state.set_log_redactor(redactor);
+                    } else {
+                        state.clear_log_redactor();
+                    }
+                    state.hub.invalidate_all_caches();
+                    ok_json(&serde_json::json!({
+                        "stored": true,
+                        "namespace": namespace,
+                        "key": key,
+                    }))
+                }
+                Ok(Err(VaultError::Locked)) => {
+                    IpcResponse::error("vault_locked", "vault is locked; unlock it first")
+                }
+                Ok(Err(err)) => IpcResponse::error("vault_write_failed", err.to_string()),
+                Err(err) => IpcResponse::error("internal_error", err.to_string()),
+            }
+        }
+        IpcRequest::DeleteSecret { namespace, key } => {
+            let ns = match parse_secret_namespace(&namespace) {
+                Ok(ns) => ns,
+                Err(resp) => return resp,
+            };
+            if !is_valid_secret_key(&key) {
+                return IpcResponse::error("invalid_params", format!("invalid secret key '{key}'"));
+            }
+            let store = Arc::clone(&state.store);
+            let key_clone = key.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let deleted = store.delete(ns, &key_clone)?;
+                let redactor = build_log_redactor(store.as_ref());
+                Ok::<(bool, Arc<DlpRedactor>), VaultError>((deleted, redactor))
+            })
+            .await;
+            match res {
+                Ok(Ok((deleted, redactor))) => {
+                    if state.store.is_unlocked() {
+                        state.set_log_redactor(redactor);
+                    } else {
+                        state.clear_log_redactor();
+                    }
+                    if deleted {
+                        state.hub.invalidate_all_caches();
+                    }
+                    ok_json(&serde_json::json!({
+                        "deleted": deleted,
+                        "namespace": namespace,
+                        "key": key,
+                    }))
+                }
+                Ok(Err(VaultError::Locked)) => {
+                    IpcResponse::error("vault_locked", "vault is locked; unlock it first")
+                }
+                Ok(Err(err)) => IpcResponse::error("vault_write_failed", err.to_string()),
+                Err(err) => IpcResponse::error("internal_error", err.to_string()),
+            }
+        }
         IpcRequest::GetAuditLog { limit } => match read_audit_tail(&state.paths, limit).await {
             Ok(records) => ok_json(&records),
             Err(err) => IpcResponse::error("audit_read_failed", err.to_string()),
@@ -1219,6 +1364,147 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
             }
             None => IpcResponse::error("remote_unavailable", "Remote HTTP server is not running"),
         },
+        IpcRequest::RegisterLocalToken {
+            client_id,
+            profile,
+            token_hash,
+        } => {
+            if client_id.trim().is_empty() {
+                return IpcResponse::error("invalid_params", "client_id must not be empty");
+            }
+            if profile.trim().is_empty() {
+                return IpcResponse::error("invalid_params", "profile must not be empty");
+            }
+            if !is_valid_sha256_hex(&token_hash) {
+                return IpcResponse::error(
+                    "invalid_params",
+                    "token_hash must be 64 lowercase hexadecimal characters",
+                );
+            }
+            match state.current_remote() {
+                Some(remote) => {
+                    let cid = client_id.clone();
+                    let prof = profile.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        remote.register_local_token_hash(&cid, &prof, &token_hash)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => ok_json(&serde_json::json!({
+                            "registered": true,
+                            "client_id": client_id,
+                            "profile": profile,
+                        })),
+                        Ok(Err(msg)) => IpcResponse::error("token_register_failed", msg),
+                        Err(err) => IpcResponse::error("internal_error", err.to_string()),
+                    }
+                }
+                None => {
+                    IpcResponse::error("remote_unavailable", "Remote HTTP server is not running")
+                }
+            }
+        }
+        IpcRequest::RevokeLocalTokens { client_id } => {
+            if client_id.trim().is_empty() {
+                return IpcResponse::error("invalid_params", "client_id must not be empty");
+            }
+            match state.current_remote() {
+                Some(remote) => {
+                    let remote_for_sessions = Arc::clone(&remote);
+                    let cid = client_id.clone();
+                    let res =
+                        tokio::task::spawn_blocking(move || remote.revoke_local_tokens(&cid)).await;
+                    let removed_sids = remote_for_sessions.revoke_local_http_sessions(&client_id);
+                    for sid in removed_sids {
+                        state.hub.close_session(&sid).await;
+                    }
+                    match res {
+                        Ok(Ok(revoked)) => ok_json(&serde_json::json!({
+                            "revoked": revoked,
+                            "client_id": client_id,
+                        })),
+                        Ok(Err(msg)) => IpcResponse::error("revoke_failed", msg),
+                        Err(err) => IpcResponse::error("internal_error", err.to_string()),
+                    }
+                }
+                None => {
+                    IpcResponse::error("remote_unavailable", "Remote HTTP server is not running")
+                }
+            }
+        }
+        IpcRequest::RevokeLocalTokenHash {
+            client_id,
+            token_hash,
+        } => {
+            if client_id.trim().is_empty() {
+                return IpcResponse::error("invalid_params", "client_id must not be empty");
+            }
+            if !is_valid_sha256_hex(&token_hash) {
+                return IpcResponse::error(
+                    "invalid_params",
+                    "token_hash must be 64 lowercase hexadecimal characters",
+                );
+            }
+            match state.current_remote() {
+                Some(remote) => {
+                    let cid = client_id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        remote.revoke_local_token_hash(&cid, &token_hash)
+                    })
+                    .await
+                    {
+                        Ok(Ok(revoked)) => ok_json(&serde_json::json!({
+                            "revoked": revoked,
+                            "client_id": client_id,
+                        })),
+                        Ok(Err(msg)) => IpcResponse::error("revoke_failed", msg),
+                        Err(err) => IpcResponse::error("internal_error", err.to_string()),
+                    }
+                }
+                None => {
+                    IpcResponse::error("remote_unavailable", "Remote HTTP server is not running")
+                }
+            }
+        }
+        IpcRequest::PruneLocalTokens {
+            client_id,
+            keep_token_hash,
+        } => {
+            if client_id.trim().is_empty() {
+                return IpcResponse::error("invalid_params", "client_id must not be empty");
+            }
+            if !is_valid_sha256_hex(&keep_token_hash) {
+                return IpcResponse::error(
+                    "invalid_params",
+                    "keep_token_hash must be 64 lowercase hexadecimal characters",
+                );
+            }
+            match state.current_remote() {
+                Some(remote) => {
+                    let remote_for_sessions = Arc::clone(&remote);
+                    let cid = client_id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        remote.prune_local_tokens(&cid, &keep_token_hash)
+                    })
+                    .await;
+                    let removed_sids = remote_for_sessions.revoke_local_http_sessions(&client_id);
+                    for sid in removed_sids {
+                        state.hub.close_session(&sid).await;
+                    }
+                    match res {
+                        Ok(Ok(revoked)) => ok_json(&serde_json::json!({
+                            "revoked": revoked,
+                            "client_id": client_id,
+                        })),
+                        Ok(Err(msg)) => IpcResponse::error("revoke_failed", msg),
+                        Err(err) => IpcResponse::error("internal_error", err.to_string()),
+                    }
+                }
+                None => {
+                    IpcResponse::error("remote_unavailable", "Remote HTTP server is not running")
+                }
+            }
+        }
         IpcRequest::SubscribeEvents | IpcRequest::Shutdown => IpcResponse::error(
             "invalid_request",
             "streaming or shutdown control requests must be handled at connection level",
@@ -1441,6 +1727,17 @@ fn tunnel_driver_name(driver: TunnelDriverKind) -> &'static str {
         TunnelDriverKind::CloudflaredQuick => "cloudflared_quick",
         TunnelDriverKind::CloudflaredNamed => "cloudflared_named",
         TunnelDriverKind::External => "external",
+    }
+}
+
+fn parse_secret_namespace(raw: &str) -> Result<SecretNamespace, IpcResponse> {
+    match raw {
+        "user" => Ok(SecretNamespace::User),
+        "infra" => Ok(SecretNamespace::Infra),
+        _ => Err(IpcResponse::error(
+            "invalid_params",
+            "invalid secret namespace: expected 'user' or 'infra'",
+        )),
     }
 }
 
@@ -2668,6 +2965,370 @@ mod tests {
         drop(events_reader);
         drop(bridge_write);
         drop(bridge_reader);
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipc_set_and_delete_secret_sync_live_and_scrub_logs_and_fail_when_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let pass = "ipc-live-secret-pass";
+        {
+            let store =
+                FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+            store.init_passphrase(pass).unwrap();
+            store.lock();
+        }
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.user_secrets.insert(
+            "LIVE_SECRET".into(),
+            UserSecretPolicy {
+                description: "Live user secret".into(),
+                tags: Vec::new(),
+                allowed_tools: vec!["srv:op".into()],
+                approval: ApprovalMode::Always,
+                block_images: true,
+            },
+        );
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let handle = start_daemon(paths.clone(), None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        let endpoint = paths.ipc_endpoint();
+        let secret_val = "live-secret-value-xyz-987654";
+
+        // Locked vault rejects SetSecret and DeleteSecret cleanly.
+        let set_locked = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::SetSecret {
+                namespace: "user".into(),
+                key: "LIVE_SECRET".into(),
+                value: RedactedString::new(secret_val),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            set_locked,
+            IpcResponse::Error { ref code, .. } if code == "vault_locked"
+        ));
+        let del_locked = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::DeleteSecret {
+                namespace: "user".into(),
+                key: "LIVE_SECRET".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            del_locked,
+            IpcResponse::Error { ref code, .. } if code == "vault_locked"
+        ));
+
+        // Unlock vault.
+        let unlock = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::UnlockVault {
+                passphrase: Some(RedactedString::new(pass)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(unlock, IpcResponse::Ok { .. }));
+
+        // Invalid namespace / key / empty value rejected.
+        for bad in [
+            IpcRequest::SetSecret {
+                namespace: "other".into(),
+                key: "LIVE_SECRET".into(),
+                value: RedactedString::new(secret_val),
+            },
+            IpcRequest::SetSecret {
+                namespace: "user".into(),
+                key: "bad:key".into(),
+                value: RedactedString::new(secret_val),
+            },
+            IpcRequest::SetSecret {
+                namespace: "user".into(),
+                key: "LIVE_SECRET".into(),
+                value: RedactedString::new(""),
+            },
+        ] {
+            let resp = crate::ipc_transport::IpcClient::request(&endpoint, &bad)
+                .await
+                .unwrap();
+            assert!(matches!(
+                resp,
+                IpcResponse::Error { ref code, .. } if code == "invalid_params"
+            ));
+        }
+
+        // SetSecret updates vault live, ListSecrets sees key without value, log_redactor scrubs it.
+        let set_ok = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::SetSecret {
+                namespace: "user".into(),
+                key: "LIVE_SECRET".into(),
+                value: RedactedString::new(secret_val),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(set_ok, IpcResponse::Ok { .. }));
+
+        let ls_after_set =
+            crate::ipc_transport::IpcClient::request(&endpoint, &IpcRequest::ListSecrets)
+                .await
+                .unwrap();
+        let ls_raw = serde_json::to_string(&ls_after_set).unwrap();
+        assert!(!ls_raw.contains(secret_val));
+        let IpcResponse::Ok { data } = ls_after_set else {
+            panic!("expected ListSecrets Ok");
+        };
+        let list: SecretsListResponse = serde_json::from_value(data).unwrap();
+        assert!(list
+            .user_secrets
+            .iter()
+            .any(|u| u.key == "LIVE_SECRET" && u.has_value));
+
+        handle
+            .state()
+            .emit_log("warn", "test", format!("upstream leaked {secret_val}"));
+        {
+            let logs = handle.state().logs.lock().unwrap();
+            let last = logs.back().unwrap();
+            assert!(!last.message.contains(secret_val));
+            assert!(last.message.contains("[REDACTED:LIVE_SECRET]"));
+        }
+
+        // Verify persistence to vault.enc.
+        let reopened =
+            FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+        reopened.unlock_passphrase(pass).unwrap();
+        assert_eq!(
+            reopened
+                .get(SecretNamespace::User, "LIVE_SECRET")
+                .unwrap()
+                .as_str(),
+            secret_val
+        );
+
+        // DeleteSecret removes key live, clears it from ListSecrets, log_redactor, and vault.enc.
+        let del_ok = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::DeleteSecret {
+                namespace: "user".into(),
+                key: "LIVE_SECRET".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            del_ok,
+            IpcResponse::Ok {
+                data: serde_json::json!({
+                    "deleted": true,
+                    "namespace": "user",
+                    "key": "LIVE_SECRET",
+                })
+            }
+        );
+
+        let ls_after_del =
+            crate::ipc_transport::IpcClient::request(&endpoint, &IpcRequest::ListSecrets)
+                .await
+                .unwrap();
+        let IpcResponse::Ok { data } = ls_after_del else {
+            panic!("expected ListSecrets Ok");
+        };
+        let list_after: SecretsListResponse = serde_json::from_value(data).unwrap();
+        assert!(list_after
+            .user_secrets
+            .iter()
+            .any(|u| u.key == "LIVE_SECRET" && !u.has_value));
+        let redactor = handle.state().log_redactor.read().unwrap().clone();
+        assert_eq!(redactor.redact_str(secret_val), secret_val);
+
+        let reopened2 =
+            FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+        reopened2.unlock_passphrase(pass).unwrap();
+        assert!(reopened2.get(SecretNamespace::User, "LIVE_SECRET").is_err());
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipc_register_prune_and_revoke_local_token_updates_live_http_auth_and_sessions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vaulty_remote::sha256_hex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.daemon.port = port;
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let handle = start_daemon_with_remote(paths.clone(), None, CancellationToken::new())
+            .await
+            .unwrap();
+        let endpoint = paths.ipc_endpoint();
+
+        // Validation: bad hash and unknown profile rejected.
+        let bad_hash = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::RegisterLocalToken {
+                client_id: "cursor".into(),
+                profile: "default".into(),
+                token_hash: "not-hex".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            bad_hash,
+            IpcResponse::Error { ref code, .. } if code == "invalid_params"
+        ));
+
+        let raw1 = "local-raw-token-alpha";
+        let hash1 = sha256_hex(raw1);
+        let bad_profile = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::RegisterLocalToken {
+                client_id: "cursor".into(),
+                profile: "ghost".into(),
+                token_hash: hash1.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            bad_profile,
+            IpcResponse::Error { ref code, .. } if code == "token_register_failed"
+        ));
+
+        // Register hash1 live.
+        let reg1 = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::RegisterLocalToken {
+                client_id: "cursor".into(),
+                profile: "default".into(),
+                token_hash: hash1.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reg1, IpcResponse::Ok { .. }));
+
+        // Authenticate via HTTP POST /mcp and capture session ID.
+        let mut init_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            }
+        })
+        .to_string();
+        let init_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {raw1}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        init_stream.write_all(init_req.as_bytes()).await.unwrap();
+        let mut init_resp = Vec::new();
+        init_stream.read_to_end(&mut init_resp).await.unwrap();
+        let init_text = String::from_utf8_lossy(&init_resp);
+        assert!(init_text.starts_with("HTTP/1.1 200 OK"), "{init_text}");
+        let session_id = init_text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+
+        // Open an active SSE stream for that local session.
+        let mut sse_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let sse_req = format!(
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {raw1}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {session_id}\r\nConnection: close\r\n\r\n"
+        );
+        sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+        let mut sse_head = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), sse_stream.read(&mut sse_head))
+            .await
+            .unwrap()
+            .unwrap();
+        let head_str = String::from_utf8_lossy(&sse_head[..n]);
+        assert!(head_str.starts_with("HTTP/1.1 200 OK"), "{head_str}");
+
+        // RevokeLocalTokens terminates the active SSE stream and rejects further HTTP requests with 401.
+        let revoked = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::RevokeLocalTokens {
+                client_id: "cursor".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            revoked,
+            IpcResponse::Ok {
+                data: serde_json::json!({ "revoked": 1, "client_id": "cursor" })
+            }
+        );
+
+        let mut eof_buf = [0u8; 64];
+        let sse_end = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let read = sse_stream.read(&mut eof_buf).await.unwrap();
+                if read == 0 {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(sse_end);
+
+        let mut post_revoke = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        post_revoke.write_all(init_req.as_bytes()).await.unwrap();
+        let mut post_revoke_resp = Vec::new();
+        post_revoke
+            .read_to_end(&mut post_revoke_resp)
+            .await
+            .unwrap();
+        let post_revoke_text = String::from_utf8_lossy(&post_revoke_resp);
+        assert!(
+            post_revoke_text.starts_with("HTTP/1.1 401"),
+            "{post_revoke_text}"
+        );
+
         handle.shutdown_and_wait().await.unwrap();
     }
 }

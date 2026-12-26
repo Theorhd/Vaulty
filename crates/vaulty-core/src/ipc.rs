@@ -41,6 +41,15 @@ impl<'de> Deserialize<'de> for RedactedString {
     }
 }
 
+/// Returns `true` if `hash` is exactly 64 lowercase hexadecimal characters (SHA-256 digest).
+#[must_use]
+pub fn is_valid_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -63,12 +72,37 @@ pub enum IpcRequest {
     RevokeCloudClient {
         client_id: String,
     },
+    RegisterLocalToken {
+        client_id: String,
+        profile: String,
+        token_hash: String,
+    },
+    RevokeLocalTokens {
+        client_id: String,
+    },
+    RevokeLocalTokenHash {
+        client_id: String,
+        token_hash: String,
+    },
+    PruneLocalTokens {
+        client_id: String,
+        keep_token_hash: String,
+    },
     ListPendingApprovals,
     ResolveApproval {
         request_id: String,
         decision: ApprovalDecision,
     },
     ListSecrets,
+    SetSecret {
+        namespace: String,
+        key: String,
+        value: RedactedString,
+    },
+    DeleteSecret {
+        namespace: String,
+        key: String,
+    },
     GetAuditLog {
         limit: usize,
     },
@@ -424,5 +458,56 @@ mod tests {
         );
         let decoded_evt: DaemonEvent = serde_json::from_str(&evt_line).unwrap();
         assert_eq!(evt, decoded_evt);
+    }
+
+    #[test]
+    fn secret_and_local_token_ipc_requests_roundtrip_and_redact() {
+        let valid_hash = "a".repeat(64);
+        assert!(is_valid_sha256_hex(&valid_hash));
+        assert!(!is_valid_sha256_hex("short"));
+        assert!(!is_valid_sha256_hex(&"A".repeat(64)));
+        assert!(!is_valid_sha256_hex(&format!("{}g", "a".repeat(63))));
+
+        let set_req = IpcRequest::SetSecret {
+            namespace: "infra".into(),
+            key: "GH_TOKEN".into(),
+            value: RedactedString::new("ghp_super_secret_value"),
+        };
+        let dbg = format!("{set_req:?}");
+        assert!(!dbg.contains("ghp_super_secret_value"));
+        assert!(dbg.contains("[REDACTED]"));
+        let set_line = serde_json::to_string(&set_req).unwrap();
+        assert!(!set_line.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(&set_line).unwrap(),
+            set_req
+        );
+
+        for req in [
+            IpcRequest::DeleteSecret {
+                namespace: "user".into(),
+                key: "CARD_1".into(),
+            },
+            IpcRequest::RegisterLocalToken {
+                client_id: "cursor".into(),
+                profile: "default".into(),
+                token_hash: valid_hash.clone(),
+            },
+            IpcRequest::RevokeLocalTokens {
+                client_id: "cursor".into(),
+            },
+            IpcRequest::RevokeLocalTokenHash {
+                client_id: "cursor".into(),
+                token_hash: valid_hash.clone(),
+            },
+            IpcRequest::PruneLocalTokens {
+                client_id: "cursor".into(),
+                keep_token_hash: valid_hash,
+            },
+        ] {
+            let line = serde_json::to_string(&req).unwrap();
+            assert!(!line.contains('\n'));
+            assert_eq!(serde_json::from_str::<IpcRequest>(&line).unwrap(), req);
+        }
     }
 }

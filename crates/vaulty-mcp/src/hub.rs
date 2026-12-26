@@ -381,6 +381,12 @@ impl McpHub {
         self.supervisor.sweep_idle(&cfg).await;
     }
 
+    /// Invalidates cached server capabilities and resource routes across all active upstreams.
+    pub fn invalidate_all_caches(&self) {
+        self.supervisor.invalidate_all_caches();
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
+    }
+
     /// Returns a status snapshot for every configured upstream server.
     #[must_use]
     pub fn server_statuses(&self) -> Vec<ServerStatusSnapshot> {

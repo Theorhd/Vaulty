@@ -9,7 +9,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use vaulty_core::ipc::CloudClientSummary;
+use vaulty_core::ipc::{is_valid_sha256_hex, CloudClientSummary};
 use vaulty_core::paths::write_atomic_secure;
 use zeroize::Zeroizing;
 
@@ -635,6 +635,32 @@ impl StateStore {
     ) -> Result<Zeroizing<String>, RemoteError> {
         let raw_token = generate_random_hex(32);
         let token_hash = sha256_hex(raw_token.as_str());
+        self.register_local_token_hash(client_id, profile, &token_hash)?;
+        Ok(raw_token)
+    }
+
+    /// Registers a pre-hashed (64 lowercase hex SHA-256) local loopback bearer token,
+    /// persisting `state.json` atomically.
+    ///
+    /// Rolls back in-memory state if persistence fails.
+    pub fn register_local_token_hash(
+        &self,
+        client_id: &str,
+        profile: &str,
+        token_hash: &str,
+    ) -> Result<(), RemoteError> {
+        if client_id.trim().is_empty() {
+            return Err(RemoteError::Internal("client_id must not be empty".into()));
+        }
+        if profile.trim().is_empty() {
+            return Err(RemoteError::Internal("profile must not be empty".into()));
+        }
+        if !is_valid_sha256_hex(token_hash) {
+            return Err(RemoteError::Internal(
+                "token_hash must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+
         let record = LocalBearerTokenRecord {
             client_id: client_id.to_string(),
             profile: profile.to_string(),
@@ -646,10 +672,10 @@ impl StateStore {
             .lock()
             .map_err(|_| RemoteError::Internal("state store lock poisoned".into()))?;
         let mut next = inner.persisted.clone();
-        next.local_tokens.insert(token_hash, record);
+        next.local_tokens.insert(token_hash.to_string(), record);
         Self::persist_locked(&self.path, &next)?;
         inner.persisted = next;
-        Ok(raw_token)
+        Ok(())
     }
 
     /// Verifies a raw local loopback bearer token in constant time against stored hashes.
@@ -673,6 +699,74 @@ impl StateStore {
         let mut next = inner.persisted.clone();
         next.local_tokens
             .retain(|_, rec| rec.client_id != client_id);
+        let removed = before.saturating_sub(next.local_tokens.len());
+        if removed > 0 {
+            Self::persist_locked(&self.path, &next)?;
+            inner.persisted = next;
+        }
+        Ok(removed)
+    }
+
+    /// Revokes a single local loopback bearer token hash belonging to `client_id`.
+    ///
+    /// Rolls back in-memory state if persistence fails.
+    pub fn revoke_local_token_hash(
+        &self,
+        client_id: &str,
+        token_hash: &str,
+    ) -> Result<bool, RemoteError> {
+        if !is_valid_sha256_hex(token_hash) {
+            return Err(RemoteError::Internal(
+                "token_hash must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| RemoteError::Internal("state store lock poisoned".into()))?;
+        let Some(matched_key) = find_btree_key_ct(&inner.persisted.local_tokens, token_hash) else {
+            return Ok(false);
+        };
+        if inner
+            .persisted
+            .local_tokens
+            .get(&matched_key)
+            .is_none_or(|rec| rec.client_id != client_id)
+        {
+            return Ok(false);
+        }
+
+        let mut next = inner.persisted.clone();
+        next.local_tokens.remove(&matched_key);
+        Self::persist_locked(&self.path, &next)?;
+        inner.persisted = next;
+        Ok(true)
+    }
+
+    /// Revokes all local loopback bearer tokens for `client_id` except `keep_token_hash`.
+    ///
+    /// Rolls back in-memory state if persistence fails.
+    pub fn revoke_local_tokens_except(
+        &self,
+        client_id: &str,
+        keep_token_hash: &str,
+    ) -> Result<usize, RemoteError> {
+        if !is_valid_sha256_hex(keep_token_hash) {
+            return Err(RemoteError::Internal(
+                "keep_token_hash must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| RemoteError::Internal("state store lock poisoned".into()))?;
+        let before = inner.persisted.local_tokens.len();
+        let mut next = inner.persisted.clone();
+        next.local_tokens.retain(|hash, rec| {
+            rec.client_id != client_id || constant_time_eq_hex(hash, keep_token_hash)
+        });
         let removed = before.saturating_sub(next.local_tokens.len());
         if removed > 0 {
             Self::persist_locked(&self.path, &next)?;
@@ -1135,5 +1229,59 @@ mod tests {
         let corrupt_path = dir.path().join("corrupt.json");
         std::fs::write(&corrupt_path, "not-json").unwrap();
         assert!(StateStore::new(corrupt_path).is_err());
+    }
+
+    #[test]
+    fn local_token_hash_register_prune_and_single_revoke_work() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let store = StateStore::new(state_path.clone()).unwrap();
+
+        assert!(store
+            .register_local_token_hash("cursor", "default", "not-a-hash")
+            .is_err());
+        assert!(store
+            .register_local_token_hash("", "default", &sha256_hex("tok"))
+            .is_err());
+        assert!(store
+            .register_local_token_hash("cursor", "", &sha256_hex("tok"))
+            .is_err());
+
+        let t1 = "raw-token-one";
+        let t2 = "raw-token-two";
+        let t3 = "raw-token-three";
+        let h1 = sha256_hex(t1);
+        let h2 = sha256_hex(t2);
+        let h3 = sha256_hex(t3);
+
+        store
+            .register_local_token_hash("cursor", "default", &h1)
+            .unwrap();
+        store
+            .register_local_token_hash("cursor", "default", &h2)
+            .unwrap();
+        store
+            .register_local_token_hash("other", "default", &h3)
+            .unwrap();
+
+        // Wrong client cannot revoke another client's hash.
+        assert!(!store.revoke_local_token_hash("other", &h1).unwrap());
+        assert!(store.verify_local_token(t1).is_some());
+
+        // Prune keeps h2 and removes h1 without touching other client's h3.
+        assert_eq!(store.revoke_local_tokens_except("cursor", &h2).unwrap(), 1);
+        assert!(store.verify_local_token(t1).is_none());
+        assert!(store.verify_local_token(t2).is_some());
+        assert!(store.verify_local_token(t3).is_some());
+
+        // Revoke single hash removes h2 only.
+        assert!(store.revoke_local_token_hash("cursor", &h2).unwrap());
+        assert!(store.verify_local_token(t2).is_none());
+        assert!(store.verify_local_token(t3).is_some());
+
+        let reloaded = StateStore::new(state_path).unwrap();
+        assert!(reloaded.verify_local_token(t1).is_none());
+        assert!(reloaded.verify_local_token(t2).is_none());
+        assert!(reloaded.verify_local_token(t3).is_some());
     }
 }

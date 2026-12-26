@@ -22,9 +22,9 @@ use vaulty_core::ipc::{
     ApprovalRequestDto, CloudClientSummary, DaemonEvent, DaemonStatusSnapshot, IpcRequest,
     IpcResponse, PairingSessionDto, RedactedString,
 };
-use vaulty_core::policy::{is_valid_canonical_rule, ToolFilter};
+use vaulty_core::policy::{is_valid_canonical_rule, is_valid_secret_key, ToolFilter};
 use vaulty_core::{Platform, VaultyPaths};
-use vaulty_remote::StateStore;
+use vaulty_remote::{generate_random_hex, sha256_hex, StateStore};
 use vaulty_vault::envelope::KdfMode;
 use vaulty_vault::keyring_backend::OsKeyringMasterKey;
 use vaulty_vault::{FileVaultStore, InMemorySecretStore, SecretNamespace, SecretStore, VaultError};
@@ -37,7 +37,7 @@ use crate::cli::{
 };
 use crate::daemon::{run_daemon_until_signal, SecretsListResponse, UserSecretMetadata};
 use crate::doctor::{format_doctor_report, run_doctor, DoctorFailed};
-use crate::ipc_transport::{parse_ndjson_line, read_ndjson_line, IpcClient};
+use crate::ipc_transport::{parse_ndjson_line, read_ndjson_line, IpcClient, IpcError};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -125,16 +125,17 @@ async fn send_ipc(paths: &VaultyPaths, req: &IpcRequest) -> anyhow::Result<IpcRe
         .with_context(|| format!("failed to reach Vaulty daemon at `{endpoint}`"))
 }
 
-async fn is_daemon_running(paths: &VaultyPaths) -> bool {
+async fn try_send_ipc(
+    paths: &VaultyPaths,
+    req: &IpcRequest,
+) -> anyhow::Result<Option<IpcResponse>> {
     let endpoint = paths.ipc_endpoint();
-    matches!(
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            IpcClient::request(&endpoint, &IpcRequest::Ping),
-        )
-        .await,
-        Ok(Ok(IpcResponse::Ok { .. }))
-    )
+    match tokio::time::timeout(IPC_TIMEOUT, IpcClient::request(&endpoint, req)).await {
+        Ok(Ok(resp)) => Ok(Some(resp)),
+        Ok(Err(IpcError::Connect(_))) => Ok(None),
+        Ok(Err(err)) => Err(err).with_context(|| format!("IPC request to `{endpoint}` failed")),
+        Err(_) => bail!("timed out waiting for Vaulty daemon at `{endpoint}`"),
+    }
 }
 
 async fn notify_reload_if_running(paths: &VaultyPaths) {
@@ -232,12 +233,7 @@ fn read_secret_value(
 }
 
 fn validate_secret_key(key: &str) -> anyhow::Result<()> {
-    if key.trim().is_empty()
-        || key.contains('{')
-        || key.contains('}')
-        || key.contains(':')
-        || key.chars().any(char::is_whitespace)
-    {
+    if !is_valid_secret_key(key) {
         bail!(
             "secret key '{key}' must be non-empty and cannot contain '{{', '}}', ':', or whitespace"
         );
@@ -545,6 +541,98 @@ struct ImportJsonOutput {
     errors: Vec<(String, String)>,
 }
 
+struct StagingSecretStore {
+    existing_infra_keys: std::sync::Mutex<Vec<String>>,
+    pending_infra: std::sync::Mutex<Vec<(String, Zeroizing<String>)>>,
+}
+
+impl StagingSecretStore {
+    fn with_existing_infra_keys(existing_infra_keys: Vec<String>) -> Self {
+        Self {
+            existing_infra_keys: std::sync::Mutex::new(existing_infra_keys),
+            pending_infra: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_pending(&self) -> Vec<(String, Zeroizing<String>)> {
+        self.pending_infra
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+
+impl SecretStore for StagingSecretStore {
+    fn is_unlocked(&self) -> bool {
+        true
+    }
+
+    fn get(&self, ns: SecretNamespace, key: &str) -> Result<Zeroizing<String>, VaultError> {
+        Err(VaultError::NotFound {
+            namespace: ns.as_str(),
+            key: key.to_string(),
+        })
+    }
+
+    fn set(
+        &self,
+        ns: SecretNamespace,
+        key: &str,
+        value: Zeroizing<String>,
+    ) -> Result<(), VaultError> {
+        if ns != SecretNamespace::Infra {
+            return Err(VaultError::ForbiddenReference(format!(
+                "import may only write infra secrets, got '{}'",
+                ns.as_str()
+            )));
+        }
+        if let Ok(mut keys) = self.existing_infra_keys.lock() {
+            if !keys.iter().any(|k| k == key) {
+                keys.push(key.to_string());
+            }
+        }
+        let mut pending = self.pending_infra.lock().map_err(|_| VaultError::Locked)?;
+        pending.push((key.to_string(), value));
+        Ok(())
+    }
+
+    fn delete(&self, _ns: SecretNamespace, _key: &str) -> Result<bool, VaultError> {
+        Ok(false)
+    }
+
+    fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError> {
+        if ns != SecretNamespace::Infra {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .existing_infra_keys
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default())
+    }
+
+    fn get_oauth_signing_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        Err(VaultError::Locked)
+    }
+
+    fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        Err(VaultError::Locked)
+    }
+}
+
+async fn rollback_daemon_infra_secrets(paths: &VaultyPaths, keys: Vec<String>) {
+    for key in keys.into_iter().rev() {
+        let _ = send_ipc(
+            paths,
+            &IpcRequest::DeleteSecret {
+                namespace: "infra".to_string(),
+                key,
+            },
+        )
+        .await;
+    }
+}
+
 async fn handle_import(
     paths: &VaultyPaths,
     args: ImportArgs,
@@ -620,14 +708,61 @@ async fn handle_import(
         return Ok(());
     }
 
-    let store = ensure_unlocked_vault_for_write(paths, false)?;
-    let summary = import_from_clients(&targets, &mut cfg, store.as_ref())?;
-    store.lock();
-
-    if !summary.imported_servers.is_empty() {
-        save_config_validated(paths, &cfg)?;
-        notify_reload_if_running(paths).await;
-    }
+    let summary = match try_send_ipc(paths, &IpcRequest::ListSecrets).await? {
+        Some(IpcResponse::Ok { data }) => {
+            let list: SecretsListResponse = serde_json::from_value(data)?;
+            if !list.vault_unlocked {
+                bail!(
+                    "vault_locked: vault is locked; run `vaulty unlock` before importing secrets"
+                );
+            }
+            let staging = StagingSecretStore::with_existing_infra_keys(list.infra_keys);
+            let summary = import_from_clients(&targets, &mut cfg, &staging)?;
+            let pending = staging.take_pending();
+            let mut pushed_keys = Vec::with_capacity(pending.len());
+            for (key, secret) in pending {
+                match send_ipc(
+                    paths,
+                    &IpcRequest::SetSecret {
+                        namespace: "infra".to_string(),
+                        key: key.clone(),
+                        value: RedactedString::new(secret.as_str()),
+                    },
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok { .. }) => pushed_keys.push(key),
+                    Ok(IpcResponse::Error { code, message }) => {
+                        rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                        bail!("{code}: {message}");
+                    }
+                    Err(err) => {
+                        rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                        return Err(err);
+                    }
+                }
+            }
+            if !summary.imported_servers.is_empty() {
+                if let Err(err) = save_config_validated(paths, &cfg) {
+                    rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                    return Err(err);
+                }
+                notify_reload_if_running(paths).await;
+            }
+            summary
+        }
+        Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+        None => {
+            let store = ensure_unlocked_vault_for_write(paths, false)?;
+            let summary = import_from_clients(&targets, &mut cfg, store.as_ref())?;
+            store.lock();
+            if !summary.imported_servers.is_empty() {
+                save_config_validated(paths, &cfg)?;
+                notify_reload_if_running(paths).await;
+            }
+            summary
+        }
+    };
 
     if json_output {
         return print_json(&ImportJsonOutput {
@@ -672,13 +807,47 @@ async fn handle_secret_set(paths: &VaultyPaths, args: SecretSetArgs) -> anyhow::
         args.value_stdin,
         true,
     )?;
+    handle_secret_set_with_value(paths, args, value).await
+}
 
-    // For passphrase vaults, avoid reading passphrase from the same piped stdin already used for the secret.
-    let store = ensure_unlocked_vault_for_write(paths, false)?;
-    store
-        .set(ns, &args.key, value)
-        .context("failed to store secret in vault")?;
-    store.lock();
+async fn handle_secret_set_with_value(
+    paths: &VaultyPaths,
+    args: SecretSetArgs,
+    value: Zeroizing<String>,
+) -> anyhow::Result<()> {
+    validate_secret_key(&args.key)?;
+
+    for rule in &args.allowed_tools {
+        if !is_valid_canonical_rule(rule) {
+            bail!(
+                "invalid --allow-tool rule '{rule}': expected canonical '<server>:<tool>' format"
+            );
+        }
+    }
+
+    if value.is_empty() {
+        bail!("secret value must not be empty");
+    }
+
+    let ns: SecretNamespace = args.kind.into();
+    let ipc_req = IpcRequest::SetSecret {
+        namespace: ns.as_str().to_string(),
+        key: args.key.clone(),
+        value: RedactedString::new(value.as_str()),
+    };
+    let stored_via_ipc = match try_send_ipc(paths, &ipc_req).await? {
+        Some(IpcResponse::Ok { .. }) => true,
+        Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+        None => {
+            // For passphrase vaults, avoid reading passphrase from the same piped stdin already used for the secret.
+            let store = ensure_unlocked_vault_for_write(paths, false)?;
+            store
+                .set(ns, &args.key, value)
+                .context("failed to store secret in vault")?;
+            store.lock();
+            false
+        }
+    };
 
     if ns == SecretNamespace::User {
         let mut cfg = load_or_default_config(paths)?;
@@ -702,13 +871,9 @@ async fn handle_secret_set(paths: &VaultyPaths, args: SecretSetArgs) -> anyhow::
             policy.block_images = block_images;
         }
         save_config_validated(paths, &cfg)?;
-        notify_reload_if_running(paths).await;
-    }
-
-    if is_daemon_running(paths).await {
-        eprintln!(
-            "Note: daemon is running; run `vaulty lock && vaulty unlock` (or `vaulty down && vaulty up`) so it reloads updated vault.enc."
-        );
+        if stored_via_ipc {
+            notify_reload_if_running(paths).await;
+        }
     }
 
     println!("Stored {} secret '{}'.", ns.as_str(), args.key);
@@ -835,34 +1000,116 @@ async fn handle_secret_rm(
     key: &str,
     kind: Option<SecretKindArg>,
 ) -> anyhow::Result<()> {
-    let store = ensure_unlocked_vault_for_write(paths, false)?;
-    let (removed_user, removed_infra) = match kind {
-        Some(SecretKindArg::User) => (store.delete(SecretNamespace::User, key)?, false),
-        Some(SecretKindArg::Infra) => (false, store.delete(SecretNamespace::Infra, key)?),
+    validate_secret_key(key)?;
+    let (removed_user, removed_infra, deleted_via_ipc) = match kind {
+        Some(SecretKindArg::User) => {
+            match try_send_ipc(
+                paths,
+                &IpcRequest::DeleteSecret {
+                    namespace: "user".to_string(),
+                    key: key.to_string(),
+                },
+            )
+            .await?
+            {
+                Some(IpcResponse::Ok { data }) => {
+                    let deleted = data
+                        .get("deleted")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    (deleted, false, true)
+                }
+                Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+                None => {
+                    let store = ensure_unlocked_vault_for_write(paths, false)?;
+                    let u = store.delete(SecretNamespace::User, key)?;
+                    store.lock();
+                    (u, false, false)
+                }
+            }
+        }
+        Some(SecretKindArg::Infra) => {
+            match try_send_ipc(
+                paths,
+                &IpcRequest::DeleteSecret {
+                    namespace: "infra".to_string(),
+                    key: key.to_string(),
+                },
+            )
+            .await?
+            {
+                Some(IpcResponse::Ok { data }) => {
+                    let deleted = data
+                        .get("deleted")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    (false, deleted, true)
+                }
+                Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+                None => {
+                    let store = ensure_unlocked_vault_for_write(paths, false)?;
+                    let i = store.delete(SecretNamespace::Infra, key)?;
+                    store.lock();
+                    (false, i, false)
+                }
+            }
+        }
         None => {
-            let u = store.delete(SecretNamespace::User, key)?;
-            let i = store.delete(SecretNamespace::Infra, key)?;
-            (u, i)
+            match try_send_ipc(
+                paths,
+                &IpcRequest::DeleteSecret {
+                    namespace: "user".to_string(),
+                    key: key.to_string(),
+                },
+            )
+            .await?
+            {
+                Some(IpcResponse::Ok { data }) => {
+                    let u = data
+                        .get("deleted")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let i = match send_ipc(
+                        paths,
+                        &IpcRequest::DeleteSecret {
+                            namespace: "infra".to_string(),
+                            key: key.to_string(),
+                        },
+                    )
+                    .await?
+                    {
+                        IpcResponse::Ok { data } => data
+                            .get("deleted")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                        IpcResponse::Error { code, message } => bail!("{code}: {message}"),
+                    };
+                    (u, i, true)
+                }
+                Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+                None => {
+                    let store = ensure_unlocked_vault_for_write(paths, false)?;
+                    let u = store.delete(SecretNamespace::User, key)?;
+                    let i = store.delete(SecretNamespace::Infra, key)?;
+                    store.lock();
+                    (u, i, false)
+                }
+            }
         }
     };
-    store.lock();
 
     let mut cfg = load_or_default_config(paths)?;
     let removed_policy =
         matches!(kind, None | Some(SecretKindArg::User)) && cfg.user_secrets.remove(key).is_some();
     if removed_policy {
         save_config_validated(paths, &cfg)?;
-        notify_reload_if_running(paths).await;
+        if deleted_via_ipc {
+            notify_reload_if_running(paths).await;
+        }
     }
 
     if !removed_user && !removed_infra && !removed_policy {
         bail!("secret '{key}' not found");
-    }
-
-    if is_daemon_running(paths).await {
-        eprintln!(
-            "Note: daemon is running; run `vaulty lock && vaulty unlock` (or `vaulty down && vaulty up`) so it reloads updated vault.enc."
-        );
     }
 
     println!("Removed secret '{key}'.");
@@ -1220,44 +1467,90 @@ pub async fn handle_connect(paths: &VaultyPaths, args: ConnectArgs) -> anyhow::R
     paths
         .ensure_dirs()
         .context("failed to create Vaulty dirs")?;
-    let mut registered_token: Option<Zeroizing<String>> = None;
-    let state_store = if transport == ClientTransportKind::Http {
-        let store = StateStore::new(paths.state_file())
-            .context("failed to open state.json for loopback token registration")?;
-        let token = store
-            .register_local_token(&args.client, &profile_name)
-            .context("failed to register loopback bearer token")?;
-        registered_token = Some(token);
-        Some(store)
+    let was_connected_http = cfg
+        .clients
+        .get(&args.client)
+        .is_some_and(|b| b.transport == ClientTransportKind::Http);
+
+    let (raw_token, token_hash) = if transport == ClientTransportKind::Http {
+        let tok = generate_random_hex(32);
+        let hash = sha256_hex(tok.as_str());
+        (Some(tok), Some(hash))
     } else {
-        None
+        (None, None)
     };
 
-    let plan_res = connector.plan_connect(
+    let plan = connector.plan_connect(
         existing_raw.as_deref(),
         &target_path,
         &binding,
         cfg.daemon.port,
-        registered_token.as_deref().map(String::as_str),
+        raw_token.as_deref().map(String::as_str),
         &vaulty_bin,
         &servers_list,
-    );
+    )?;
 
-    let plan = match plan_res {
-        Ok(p) => p,
-        Err(err) => {
-            if let Some(store) = &state_store {
-                let _ = store.revoke_local_tokens_for_client(&args.client);
+    enum TokenRegistration {
+        None,
+        Daemon,
+        Offline(StateStore),
+    }
+
+    async fn rollback_local_token(
+        reg: &TokenRegistration,
+        paths: &VaultyPaths,
+        client_id: &str,
+        hash: &str,
+    ) {
+        match reg {
+            TokenRegistration::Daemon => {
+                let _ = send_ipc(
+                    paths,
+                    &IpcRequest::RevokeLocalTokenHash {
+                        client_id: client_id.to_string(),
+                        token_hash: hash.to_string(),
+                    },
+                )
+                .await;
             }
-            return Err(err.into());
+            TokenRegistration::Offline(store) => {
+                let _ = store.revoke_local_token_hash(client_id, hash);
+            }
+            TokenRegistration::None => {}
         }
+    }
+
+    let token_reg = if let Some(hash) = token_hash.as_deref() {
+        match try_send_ipc(
+            paths,
+            &IpcRequest::RegisterLocalToken {
+                client_id: args.client.clone(),
+                profile: profile_name.clone(),
+                token_hash: hash.to_string(),
+            },
+        )
+        .await?
+        {
+            Some(IpcResponse::Ok { .. }) => TokenRegistration::Daemon,
+            Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+            None => {
+                let store = StateStore::new(paths.state_file())
+                    .context("failed to open state.json for loopback token registration")?;
+                store
+                    .register_local_token_hash(&args.client, &profile_name, hash)
+                    .context("failed to register loopback bearer token")?;
+                TokenRegistration::Offline(store)
+            }
+        }
+    } else {
+        TokenRegistration::None
     };
 
     let backup = match apply_connect_plan(&paths.backups_dir(), &plan) {
         Ok(b) => b,
         Err(err) => {
-            if let Some(store) = &state_store {
-                let _ = store.revoke_local_tokens_for_client(&args.client);
+            if let Some(hash) = token_hash.as_deref() {
+                rollback_local_token(&token_reg, paths, &args.client, hash).await;
             }
             return Err(err.into());
         }
@@ -1267,13 +1560,49 @@ pub async fn handle_connect(paths: &VaultyPaths, args: ConnectArgs) -> anyhow::R
     updated_binding.managed_entries = plan.managed_entries.clone();
     cfg.clients.insert(args.client.clone(), updated_binding);
     if let Err(err) = save_config_validated(paths, &cfg) {
-        if let Some(store) = &state_store {
-            let _ = store.revoke_local_tokens_for_client(&args.client);
+        if let Some(hash) = token_hash.as_deref() {
+            rollback_local_token(&token_reg, paths, &args.client, hash).await;
         }
         return Err(err);
     }
 
-    let safe_diff = match &registered_token {
+    if was_connected_http {
+        if let Some(hash) = token_hash.as_deref() {
+            match &token_reg {
+                TokenRegistration::Daemon => {
+                    match send_ipc(
+                        paths,
+                        &IpcRequest::PruneLocalTokens {
+                            client_id: args.client.clone(),
+                            keep_token_hash: hash.to_string(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(IpcResponse::Ok { .. }) => {}
+                        Ok(IpcResponse::Error { code, message }) => {
+                            eprintln!(
+                                "Warning: failed to revoke previous loopback token(s) ({code}: {message})."
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Warning: failed to revoke previous loopback token(s): {err}."
+                            );
+                        }
+                    }
+                }
+                TokenRegistration::Offline(store) => {
+                    if let Err(err) = store.revoke_local_tokens_except(&args.client, hash) {
+                        eprintln!("Warning: failed to revoke previous loopback token(s): {err}.");
+                    }
+                }
+                TokenRegistration::None => {}
+            }
+        }
+    }
+
+    let safe_diff = match &raw_token {
         Some(tok) if !tok.is_empty() => plan.diff_preview.replace(tok.as_str(), "[REDACTED]"),
         _ => plan.diff_preview.clone(),
     };
@@ -1284,11 +1613,6 @@ pub async fn handle_connect(paths: &VaultyPaths, args: ConnectArgs) -> anyhow::R
         println!("Backup saved to {}", b.display());
     }
     notify_reload_if_running(paths).await;
-    if transport == ClientTransportKind::Http && is_daemon_running(paths).await {
-        eprintln!(
-            "Note: daemon caches state.json at startup; run `vaulty down && vaulty up` to activate the new loopback bearer token."
-        );
-    }
     println!(
         "Connected '{}' to {} via {:?}.",
         args.client,
@@ -1324,19 +1648,32 @@ pub async fn handle_disconnect(paths: &VaultyPaths, args: DisconnectArgs) -> any
         save_config_validated(paths, &cfg)?;
     }
 
-    let mut revoked_tokens = 0usize;
-    if paths.state_file().exists() {
-        let store = StateStore::new(paths.state_file())
-            .context("failed to open state.json to revoke loopback tokens")?;
-        revoked_tokens = store.revoke_local_tokens_for_client(&args.client)?;
-    }
+    let revoked_tokens = match try_send_ipc(
+        paths,
+        &IpcRequest::RevokeLocalTokens {
+            client_id: args.client.clone(),
+        },
+    )
+    .await?
+    {
+        Some(IpcResponse::Ok { data }) => data
+            .get("revoked")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+        Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+        None => {
+            if paths.state_file().exists() {
+                let store = StateStore::new(paths.state_file())
+                    .context("failed to open state.json to revoke loopback tokens")?;
+                store.revoke_local_tokens_for_client(&args.client)?
+            } else {
+                0
+            }
+        }
+    };
 
     notify_reload_if_running(paths).await;
-    if revoked_tokens > 0 && is_daemon_running(paths).await {
-        eprintln!(
-            "Note: daemon caches state.json at startup; run `vaulty down && vaulty up` so token revocation takes effect immediately."
-        );
-    }
     println!(
         "Disconnected '{}' (revoked {} loopback token(s)).",
         args.client, revoked_tokens
@@ -1486,6 +1823,14 @@ pub async fn handle_status(paths: &VaultyPaths, json_output: bool) -> anyhow::Re
     }
 }
 
+fn format_log_tail_line(line: &str, json_output: bool) -> String {
+    if json_output {
+        serde_json::json!({ "line": line }).to_string()
+    } else {
+        line.to_string()
+    }
+}
+
 async fn handle_logs(
     paths: &VaultyPaths,
     lines: usize,
@@ -1511,7 +1856,7 @@ async fn handle_logs(
     }
 
     for line in &tail {
-        println!("{line}");
+        println!("{}", format_log_tail_line(line, json_output));
     }
 
     if !follow {
@@ -1943,5 +2288,258 @@ mod tests {
         assert!(patched_bridge["mcpServers"]["vaulty"]
             .get("headers")
             .is_none());
+    }
+
+    #[test]
+    fn format_log_tail_line_emits_valid_json_when_json_output_enabled() {
+        let raw = "hello \"world\" \\ line\nnext";
+        assert_eq!(format_log_tail_line(raw, false), raw);
+
+        let json_line = format_log_tail_line(raw, true);
+        assert!(!json_line.contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+        assert_eq!(parsed["line"], raw);
+    }
+
+    #[test]
+    fn staging_secret_store_collects_infra_secrets_only_and_tracks_keys() {
+        let staging = StagingSecretStore::with_existing_infra_keys(vec!["EXISTING".into()]);
+        assert!(staging.is_unlocked());
+        assert_eq!(
+            staging.list_keys(SecretNamespace::Infra).unwrap(),
+            vec!["EXISTING".to_string()]
+        );
+        assert!(staging
+            .set(
+                SecretNamespace::User,
+                "USER_KEY",
+                Zeroizing::new("secret".into())
+            )
+            .is_err());
+        staging
+            .set(
+                SecretNamespace::Infra,
+                "NEW_KEY",
+                Zeroizing::new("ghp_staged".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            staging.list_keys(SecretNamespace::Infra).unwrap(),
+            vec!["EXISTING".to_string(), "NEW_KEY".to_string()]
+        );
+        let pending = staging.take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "NEW_KEY");
+        assert_eq!(pending[0].1.as_str(), "ghp_staged");
+        assert!(staging.take_pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_secret_set_and_rm_route_through_live_daemon_ipc() {
+        let dir = tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let pass = "cli-live-secret-pass";
+        {
+            let store = open_vault_store(&paths);
+            store.init_passphrase(pass).unwrap();
+            store.lock();
+        }
+
+        let handle = crate::daemon::start_daemon(
+            paths.clone(),
+            None,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let make_set_args = || SecretSetArgs {
+            key: "LIVE_USER_KEY".into(),
+            kind: SecretKindArg::User,
+            label: Some("Live key".into()),
+            tags: vec!["live".into()],
+            allowed_tools: vec!["srv:tool".into()],
+            approval: None,
+            block_images: Some(true),
+            value_stdin: true,
+        };
+        let secret_val = "ultra-secret-cli-ipc-999";
+
+        // Locked daemon fails cleanly without creating user_secrets config metadata.
+        let locked_err = handle_secret_set_with_value(
+            &paths,
+            make_set_args(),
+            Zeroizing::new(secret_val.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(locked_err.to_string().contains("vault_locked"));
+        assert!(!load_or_default_config(&paths)
+            .unwrap()
+            .user_secrets
+            .contains_key("LIVE_USER_KEY"));
+
+        // Unlock daemon and write secret via CLI helper -> live daemon IPC.
+        let unlock = send_ipc(
+            &paths,
+            &IpcRequest::UnlockVault {
+                passphrase: Some(RedactedString::new(pass)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(unlock, IpcResponse::Ok { .. }));
+
+        handle_secret_set_with_value(
+            &paths,
+            make_set_args(),
+            Zeroizing::new(secret_val.to_string()),
+        )
+        .await
+        .unwrap();
+
+        let ls_resp = send_ipc(&paths, &IpcRequest::ListSecrets).await.unwrap();
+        let ls_json = serde_json::to_string(&ls_resp).unwrap();
+        assert!(!ls_json.contains(secret_val));
+        let IpcResponse::Ok { data } = ls_resp else {
+            panic!("expected ListSecrets Ok");
+        };
+        let parsed: SecretsListResponse = serde_json::from_value(data).unwrap();
+        assert!(parsed.vault_unlocked);
+        let item = parsed
+            .user_secrets
+            .iter()
+            .find(|u| u.key == "LIVE_USER_KEY")
+            .unwrap();
+        assert!(item.has_value);
+
+        handle
+            .state()
+            .emit_log("info", "test", format!("echo {secret_val}"));
+        {
+            let logs = handle.state().logs.lock().unwrap();
+            let last = logs.back().unwrap();
+            assert!(!last.message.contains(secret_val));
+            assert!(last.message.contains("[REDACTED:LIVE_USER_KEY]"));
+        }
+
+        // Remove secret through live daemon IPC.
+        handle_secret_rm(&paths, "LIVE_USER_KEY", Some(SecretKindArg::User))
+            .await
+            .unwrap();
+        let cfg = Config::load_from(&paths.config_file()).unwrap();
+        assert!(!cfg.user_secrets.contains_key("LIVE_USER_KEY"));
+        let redactor = handle.state().log_redactor.read().unwrap().clone();
+        assert_eq!(redactor.redact_str(secret_val), secret_val);
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    async fn http_mcp_init_status(port: u16, bearer: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "cli-test", "version": "1" }
+            }
+        })
+        .to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        text.lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn handle_connect_reconnect_and_disconnect_sync_live_daemon_tokens() {
+        let dir = tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut cfg = Config::default();
+        cfg.daemon.port = port;
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let handle = crate::daemon::start_daemon_with_remote(
+            paths.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let client_cfg_path = dir.path().join("cursor_mcp.json");
+        fs::write(&client_cfg_path, r#"{"mcpServers":{}}"#).unwrap();
+
+        let make_connect_args = || ConnectArgs {
+            client: "cursor".into(),
+            profile: None,
+            server: None,
+            exposure: crate::cli::ExposureArg::Hub,
+            mode: Some(ConnectMode::Http),
+            config_path: Some(client_cfg_path.clone()),
+            dry_run: false,
+        };
+        handle_connect(&paths, make_connect_args()).await.unwrap();
+
+        let read_tok = |path: &Path| -> String {
+            let v: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            v["mcpServers"]["vaulty"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap()
+                .to_string()
+        };
+        let tok1 = read_tok(&client_cfg_path);
+        assert_eq!(http_mcp_init_status(port, &tok1).await, 200);
+
+        // Reconnect rotates token and revokes tok1 live (Minor #3a).
+        handle_connect(&paths, make_connect_args()).await.unwrap();
+        let tok2 = read_tok(&client_cfg_path);
+        assert_ne!(tok1, tok2);
+        assert_eq!(http_mcp_init_status(port, &tok1).await, 401);
+        assert_eq!(http_mcp_init_status(port, &tok2).await, 200);
+
+        // Disconnect revokes tok2 immediately on the live daemon.
+        handle_disconnect(
+            &paths,
+            DisconnectArgs {
+                client: "cursor".into(),
+                config_path: Some(client_cfg_path),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(http_mcp_init_status(port, &tok2).await, 401);
+
+        handle.shutdown_and_wait().await.unwrap();
     }
 }

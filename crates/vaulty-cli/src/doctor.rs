@@ -541,7 +541,7 @@ fn check_config(paths: &VaultyPaths) -> (DoctorCheck, Option<Config>) {
         hints.push("Use only valid `secret://infra/<key>` references in config.toml.".to_string());
     }
 
-    if messages.is_empty() {
+    if status != CheckStatus::Error {
         messages.push(format!(
             "valid v{} ({} server(s), {} profile(s), {} infra secret ref(s))",
             cfg.version,
@@ -936,15 +936,45 @@ fn check_upstream_dependencies(cfg: Option<&Config>, enriched_path: &str) -> Doc
 }
 
 fn is_valid_http_url(url: &str) -> bool {
-    let Some(rest) = url
+    let trimmed = url.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = trimmed
         .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
     else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("");
-    !host.trim().is_empty()
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.is_empty() {
+        return false;
+    }
+    if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let Some((ipv6, remainder)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        match remainder.strip_prefix(':') {
+            None => remainder.is_empty(),
+            Some(port) => !port.is_empty() && port.parse::<u16>().is_ok(),
+        }
+    } else {
+        let (host, port_opt) = match hostport.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        };
+        if host.is_empty() {
+            return false;
+        }
+        match port_opt {
+            None => true,
+            Some(port) => !port.is_empty() && port.parse::<u16>().is_ok(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -984,7 +1014,7 @@ fn check_remote_and_tunnel(
     }
 
     let Some(cfg) = cfg else {
-        if messages.is_empty() {
+        if status != CheckStatus::Error {
             messages.push("remote tunnel disabled (default)".to_string());
         }
         return DoctorCheck {
@@ -1008,7 +1038,7 @@ fn check_remote_and_tunnel(
 
     match cfg.tunnel.driver {
         TunnelDriverKind::None => {
-            if messages.is_empty() {
+            if status != CheckStatus::Error {
                 messages.push("remote tunnel disabled (driver = none)".to_string());
             }
         }
@@ -1509,5 +1539,56 @@ mod tests {
         assert_eq!(clients.status, CheckStatus::Warn);
         assert!(clients.message.contains("4173"));
         assert!(!clients.message.contains("SECRET_LOOPBACK_TOK"));
+    }
+
+    #[test]
+    fn is_valid_http_url_rejects_empty_host_whitespace_and_bad_ports() {
+        for bad in [
+            "http://:8080",
+            "https://:443/mcp",
+            "http://bad host/",
+            "http://user@:8080",
+            "http://[]:8080",
+            "http://example.com:abc",
+            "http://example.com:99999",
+            "http://a:b:8080",
+            "ftp://example.com",
+        ] {
+            assert!(!is_valid_http_url(bad), "expected invalid URL: {bad}");
+        }
+        for good in [
+            "http://127.0.0.1:4173/mcp",
+            "https://vaulty.example.com",
+            "http://[::1]:8080/mcp",
+            "https://user@example.com:8443/sse",
+        ] {
+            assert!(is_valid_http_url(good), "expected valid URL: {good}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permission_warning_preserves_summary_in_config_and_remote_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        Config::default().save_to(&paths.config_file()).unwrap();
+        fs::write(paths.state_file(), r#"{"version":1}"#).unwrap();
+        fs::set_permissions(paths.config_file(), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(paths.state_file(), fs::Permissions::from_mode(0o644)).unwrap();
+
+        let report = run_doctor_with(&paths, &test_opts(Some(String::new()), true)).await;
+        let cfg_check = find_check(&report, "Config (config.toml)");
+        assert_eq!(cfg_check.status, CheckStatus::Warn);
+        assert!(cfg_check.message.contains("0644"));
+        assert!(cfg_check.message.contains("valid v"));
+
+        let remote_check = find_check(&report, "Remote & Tunnel");
+        assert_eq!(remote_check.status, CheckStatus::Warn);
+        assert!(remote_check.message.contains("0644"));
+        assert!(remote_check.message.contains("remote tunnel disabled"));
     }
 }
