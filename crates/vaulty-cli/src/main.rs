@@ -23,7 +23,7 @@ async fn run() -> anyhow::Result<()> {
 
     match cli.command {
         None => {
-            println!("Vaulty interactive TUI is coming in Task 5.3. Run `vaulty --help` for available commands.");
+            vaulty_cli::tui::run_tui(&paths).await?;
         }
         Some(Commands::Daemon) => {
             init_tracing("info");
