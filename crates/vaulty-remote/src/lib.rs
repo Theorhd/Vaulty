@@ -11,7 +11,8 @@ pub use error::RemoteError;
 pub use http::{
     approval_url, build_remote_router, is_direct_loopback, RemoteHttpState,
     APPROVAL_CSRF_COOKIE_NAME, HTTP_SESSION_IDLE_TIMEOUT_SECS, MAX_APPROVE_BODY_BYTES,
-    MAX_HTTP_SESSIONS, MAX_MCP_BODY_BYTES, SSE_KEEPALIVE_SECS,
+    MAX_HTTP_SESSIONS, MAX_HTTP_SESSIONS_PER_SUBJECT, MAX_MCP_BODY_BYTES, MAX_SSE_STREAMS,
+    SSE_KEEPALIVE_SECS,
 };
 pub use jwt::{
     issue_access_token, issue_access_token_with_epoch, validate_jwt_structure, verify_access_token,
@@ -21,7 +22,7 @@ pub use oauth::{
     compute_pkce_s256, html_escape, is_allowed_redirect_uri, oauth_router, OAuthService, OAuthState,
 };
 pub use pairing::{LocalApprovalTokens, PairingManager};
-pub use server::{RemoteServer, RemoteServerConfig};
+pub use server::{RemoteServer, RemoteServerConfig, TunnelStatusEvent};
 pub use state_store::{
     constant_time_eq_hex, generate_random_hex, sha256_hex, LocalBearerTokenRecord,
     OAuthClientRecord, PersistedState, RefreshTokenRecord, RotatedRefreshTokenRecord, StateStore,

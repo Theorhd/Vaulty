@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::Url;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 use vaulty_core::config::{TunnelConfig, TunnelDriverKind};
@@ -48,6 +48,10 @@ enum TunnelShutdown {
         local_port: u16,
         timeout: Duration,
     },
+    #[cfg(test)]
+    Synthetic {
+        exit_rx: tokio::sync::oneshot::Receiver<String>,
+    },
 }
 
 /// Active tunnel handle owning the public HTTPS URL and optional shutdown hook.
@@ -78,6 +82,50 @@ impl TunnelHandle {
         &self.public_url
     }
 
+    #[cfg(test)]
+    pub(crate) fn synthetic(
+        driver: &'static str,
+        public_url: String,
+        exit_rx: tokio::sync::oneshot::Receiver<String>,
+    ) -> Self {
+        Self {
+            driver,
+            public_url,
+            shutdown: Some(TunnelShutdown::Synthetic { exit_rx }),
+        }
+    }
+
+    /// Waits until the underlying tunnel subprocess exits unexpectedly.
+    ///
+    /// Drivers without a long-running child process (Tailscale Funnel, External BYO)
+    /// pend until this future is cancelled. Returns a sanitized exit summary when available.
+    pub async fn wait_exit(&mut self) -> Option<String> {
+        match self.shutdown.as_mut() {
+            Some(TunnelShutdown::Child { child, drain_task }) => {
+                let status = child.wait().await;
+                if let Some(task) = drain_task.take() {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+                }
+                match status {
+                    Ok(exit) => Some(format!(
+                        "tunnel process '{}' exited with {exit}",
+                        self.driver
+                    )),
+                    Err(err) => Some(format!(
+                        "tunnel process '{}' wait failed: {err}",
+                        self.driver
+                    )),
+                }
+            }
+            #[cfg(test)]
+            Some(TunnelShutdown::Synthetic { exit_rx }) => match exit_rx.await {
+                Ok(reason) => Some(reason),
+                Err(_) => std::future::pending().await,
+            },
+            Some(TunnelShutdown::Tailscale { .. }) | None => std::future::pending().await,
+        }
+    }
+
     /// Gracefully stops the tunnel subprocess or tears down Tailscale Funnel.
     pub async fn stop(mut self) {
         let Some(shutdown) = self.shutdown.take() else {
@@ -105,6 +153,8 @@ impl TunnelHandle {
                     tracing::warn!(error = %err, port = local_port, "failed to stop tailscale funnel");
                 }
             }
+            #[cfg(test)]
+            TunnelShutdown::Synthetic { .. } => {}
         }
     }
 }
@@ -583,7 +633,7 @@ impl TunnelDriver for CloudflaredDriver {
         // Quick tunnel mode: read stderr until a validated trycloudflare.com URL appears.
         let mut reader = BufReader::new(stderr);
         let mut recent = VecDeque::new();
-        let mut line_buf = Vec::new();
+        let mut line_buf = Zeroizing::new(Vec::new());
         let discovered = tokio::time::timeout(self.startup_timeout, async {
             loop {
                 match read_bounded_line(&mut reader, &mut line_buf, MAX_READ_LINE_BYTES).await {
@@ -759,35 +809,57 @@ async fn drain_stderr_loop(
     drain_reader_loop(reader, secret_to_scrub, early_tx).await;
 }
 
-async fn drain_reader_loop(
-    mut reader: BufReader<ChildStderr>,
+async fn drain_reader_loop<R: AsyncRead + Unpin>(
+    mut reader: BufReader<R>,
     mut secret_to_scrub: Option<Zeroizing<String>>,
     mut early_tx: Option<tokio::sync::mpsc::Sender<String>>,
 ) {
-    let mut line_buf = Vec::new();
-    while let Ok(true) = read_bounded_line(&mut reader, &mut line_buf, MAX_READ_LINE_BYTES).await {
+    let mut line_buf = Zeroizing::new(Vec::new());
+    loop {
+        let read_result = if let Some(ref tx) = early_tx {
+            tokio::select! {
+                biased;
+                () = tx.closed() => {
+                    early_tx = None;
+                    secret_to_scrub = None;
+                    line_buf = Zeroizing::new(Vec::new());
+                    continue;
+                }
+                res = read_bounded_line(&mut reader, &mut line_buf, MAX_READ_LINE_BYTES) => res,
+            }
+        } else {
+            read_bounded_line(&mut reader, &mut line_buf, MAX_READ_LINE_BYTES).await
+        };
+
+        let Ok(true) = read_result else {
+            break;
+        };
+
         if let Some(ref tx) = early_tx {
             if tx.is_closed() {
                 early_tx = None;
                 secret_to_scrub = None;
+                line_buf = Zeroizing::new(Vec::new());
                 continue;
             }
-            let mut line = String::from_utf8_lossy(&line_buf).into_owned();
+            let mut line = Zeroizing::new(String::from_utf8_lossy(&line_buf).into_owned());
             if let Some(ref secret) = secret_to_scrub {
                 if !secret.is_empty() && line.contains(secret.as_str()) {
-                    line = line.replace(secret.as_str(), "[REDACTED]");
+                    let scrubbed = line.replace(secret.as_str(), "[REDACTED]");
+                    *line = scrubbed;
                 }
             }
             if tx.try_send(sanitize_short_message(&line)).is_err() && tx.is_closed() {
                 early_tx = None;
                 secret_to_scrub = None;
+                line_buf = Zeroizing::new(Vec::new());
             }
         }
     }
 }
 
-async fn read_bounded_line(
-    reader: &mut BufReader<ChildStderr>,
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<bool> {
@@ -797,15 +869,20 @@ async fn read_bounded_line(
     if n == 0 {
         return Ok(false);
     }
-    // If a single line exceeded max_bytes without a newline, discard the remainder of that line.
+    // If a single line exceeded max_bytes without a newline, discard strictly through that line's '\n'.
     if buf.len() > max_bytes && buf.last() != Some(&b'\n') {
         buf.truncate(max_bytes);
-        let mut discard = [0u8; 512];
         loop {
-            let read = reader.read(&mut discard).await?;
-            if read == 0 || discard[..read].contains(&b'\n') {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
                 break;
             }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = available.len();
+            reader.consume(len);
         }
     }
     Ok(true)
@@ -1216,5 +1293,49 @@ exit 0
             .await
             .unwrap_err();
         assert!(missing_err.to_string().contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_preserves_next_line_after_oversized_line() {
+        let mut payload = vec![b'a'; 64];
+        payload.extend_from_slice(b"TAIL\nnext-line-intact\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(payload));
+        let mut buf = Zeroizing::new(Vec::new());
+
+        assert!(read_bounded_line(&mut reader, &mut buf, 16).await.unwrap());
+        assert_eq!(buf.len(), 16);
+        assert!(buf.iter().all(|&b| b == b'a'));
+
+        assert!(read_bounded_line(&mut reader, &mut buf, 64).await.unwrap());
+        assert_eq!(buf.as_slice(), b"next-line-intact\n");
+
+        assert!(!read_bounded_line(&mut reader, &mut buf, 64).await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tunnel_handle_wait_exit_reports_child_crash() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.05; exit 42"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let mut handle = TunnelHandle {
+            driver: "cloudflared_quick",
+            public_url: "https://crash-test.trycloudflare.com".into(),
+            shutdown: Some(TunnelShutdown::Child {
+                child,
+                drain_task: None,
+            }),
+        };
+
+        let reason = tokio::time::timeout(Duration::from_secs(2), handle.wait_exit())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reason.contains("cloudflared_quick"));
+        assert!(reason.contains("42"));
     }
 }

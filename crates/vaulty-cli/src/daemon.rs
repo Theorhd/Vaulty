@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,8 +24,8 @@ use vaulty_mcp::transport::{DefaultTransportFactory, TransportFactory};
 use vaulty_mcp::{ClientSessionContext, ExposureView, McpHub, RPC_ERR_INVALID_REQUEST};
 use vaulty_remote::tunnel::build_tunnel_driver;
 use vaulty_remote::{
-    approval_url, LocalApprovalTokens, OAuthService, PairingManager, RemoteError, RemoteServer,
-    RemoteServerConfig, StateStore,
+    approval_url, LocalApprovalTokens, OAuthService, PairingManager, RemoteError, RemoteHttpState,
+    RemoteServer, RemoteServerConfig, StateStore, TunnelStatusEvent,
 };
 use vaulty_vault::envelope::KdfMode;
 use vaulty_vault::keyring_backend::OsKeyringMasterKey;
@@ -65,16 +65,17 @@ pub trait RemoteController: Send + Sync + fmt::Debug {
 /// Concrete [`RemoteController`] backed by a live [`RemoteServer`] and persistent [`StateStore`].
 pub struct DaemonRemoteController {
     driver_name: String,
-    tunnel_active: bool,
+    tunnel_active: Arc<AtomicBool>,
     tunnel_profile: StdRwLock<String>,
-    tunnel_last_error: Option<String>,
+    tunnel_last_error: Arc<StdRwLock<Option<String>>>,
     local_http_bind: String,
     local_base_url: String,
-    public_url: Option<String>,
+    public_url: Arc<StdRwLock<Option<String>>>,
     state_store: Arc<StateStore>,
     pairing: Arc<PairingManager>,
     approval_tokens: Arc<LocalApprovalTokens>,
     oauth: Arc<OAuthService>,
+    http_state: RemoteHttpState,
     hub: Arc<McpHub>,
 }
 
@@ -82,7 +83,7 @@ impl fmt::Debug for DaemonRemoteController {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonRemoteController")
             .field("driver_name", &self.driver_name)
-            .field("tunnel_active", &self.tunnel_active)
+            .field("tunnel_active", &self.tunnel_active.load(Ordering::Acquire))
             .field(
                 "tunnel_profile",
                 &self
@@ -91,9 +92,23 @@ impl fmt::Debug for DaemonRemoteController {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_str(),
             )
-            .field("tunnel_last_error", &self.tunnel_last_error)
+            .field(
+                "tunnel_last_error",
+                &self
+                    .tunnel_last_error
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref(),
+            )
             .field("local_http_bind", &self.local_http_bind)
-            .field("public_url", &self.public_url)
+            .field(
+                "public_url",
+                &self
+                    .public_url
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref(),
+            )
             .field("state_store", &self.state_store)
             .field("pairing", &self.pairing)
             .field("approval_tokens", &self.approval_tokens)
@@ -108,12 +123,22 @@ impl RemoteController for DaemonRemoteController {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let public_url = self
+            .public_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let last_error = self
+            .tunnel_last_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         TunnelStatusSnapshot {
-            active: self.tunnel_active,
+            active: self.tunnel_active.load(Ordering::Acquire),
             driver: self.driver_name.clone(),
-            public_url: self.public_url.clone(),
+            public_url,
             profile,
-            last_error: self.tunnel_last_error.clone(),
+            last_error,
         }
     }
 
@@ -124,14 +149,19 @@ impl RemoteController for DaemonRemoteController {
         if ttl_secs == 0 {
             return Err("pairing TTL must be greater than 0".to_string());
         }
-        let public_mcp_url = self.public_url.as_deref().map(|base| {
-            let trimmed = base.trim_end_matches('/');
-            if profile == "default" {
-                format!("{trimmed}/mcp")
-            } else {
-                format!("{trimmed}/p/{profile}/mcp")
-            }
-        });
+        let public_mcp_url = self
+            .public_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .map(|base| {
+                let trimmed = base.trim_end_matches('/');
+                if profile == "default" {
+                    format!("{trimmed}/mcp")
+                } else {
+                    format!("{trimmed}/p/{profile}/mcp")
+                }
+            });
         Ok(self
             .pairing
             .start_pairing(profile, public_mcp_url, ttl_secs))
@@ -142,13 +172,37 @@ impl RemoteController for DaemonRemoteController {
     }
 
     fn revoke_cloud_client(&self, client_id: &str) -> Result<bool, String> {
-        self.state_store
+        let res = self
+            .state_store
             .revoke_client(client_id)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string());
+        // Always cancel active HTTP/SSE sessions in memory (matches StateStore fail-closed revoke).
+        let removed_sids = self
+            .http_state
+            .revoke_sessions_for_subject(&format!("oauth:{client_id}"));
+        if !removed_sids.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let hub = Arc::clone(&self.hub);
+                handle.spawn(async move {
+                    for sid in removed_sids {
+                        hub.close_session(&sid).await;
+                    }
+                });
+            }
+        }
+        res
     }
 
     fn issue_approval_url(&self, request_id: &str, ttl_secs: u64) -> Option<String> {
+        let broker = self.hub.approval_broker();
+        if !broker.is_pending(request_id) {
+            return None;
+        }
         let token = self.approval_tokens.issue(request_id, ttl_secs);
+        if !broker.is_pending(request_id) {
+            let _ = self.approval_tokens.remove_by_request_id(request_id);
+            return None;
+        }
         Some(approval_url(&self.local_base_url, &token))
     }
 
@@ -445,7 +499,13 @@ pub async fn start_daemon_with_remote(
     .await
     {
         Ok((server, controller)) => {
+            if handle.state.cancel_token.is_cancelled() {
+                server.shutdown().await;
+                let _ = handle.shutdown_and_wait().await;
+                return Err(anyhow::anyhow!("daemon startup cancelled"));
+            }
             let status = controller.tunnel_status();
+            let tunnel_events = server.subscribe_tunnel_events();
             handle.state.emit_log(
                 "info",
                 "remote",
@@ -472,11 +532,13 @@ pub async fn start_daemon_with_remote(
             }
             handle
                 .state
-                .set_remote_controller(Some(controller as Arc<dyn RemoteController>));
+                .set_remote_controller(Some(Arc::clone(&controller) as Arc<dyn RemoteController>));
             let _ = handle
                 .state
                 .events_tx
                 .send(DaemonEvent::TunnelStateChanged(status));
+            let _relay =
+                spawn_tunnel_event_relay(tunnel_events, controller, Arc::clone(&handle.state));
             Ok(handle)
         }
         Err(err) => {
@@ -572,23 +634,82 @@ async fn start_remote_subsystem(
         }
     };
 
-    let tunnel_active = server.tunnel_driver_name().is_some();
+    let tunnel_last_error_shared = server.tunnel_last_error_shared();
+    if let Some(err_msg) = tunnel_last_error {
+        let mut guard = tunnel_last_error_shared
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(err_msg);
+    }
     let controller = Arc::new(DaemonRemoteController {
         driver_name,
-        tunnel_active,
+        tunnel_active: server.tunnel_active_shared(),
         tunnel_profile: StdRwLock::new(cfg.tunnel.profile.clone()),
-        tunnel_last_error,
+        tunnel_last_error: tunnel_last_error_shared,
         local_http_bind: server.local_addr().to_string(),
         local_base_url: server.local_base_url(),
-        public_url: server.public_url().map(str::to_string),
+        public_url: server.public_url_shared(),
         state_store,
         pairing,
         approval_tokens,
         oauth: Arc::clone(server.oauth_service()),
+        http_state: server.http_state().clone(),
         hub,
     });
 
     Ok((server, controller))
+}
+
+fn spawn_tunnel_event_relay(
+    mut tunnel_events: broadcast::Receiver<TunnelStatusEvent>,
+    controller: Arc<DaemonRemoteController>,
+    state: Arc<DaemonState>,
+) -> JoinHandle<()> {
+    let cancel = state.cancel_token.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                res = tunnel_events.recv() => match res {
+                    Ok(ev) => {
+                        let profile = controller
+                            .tunnel_profile
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if ev.active {
+                            if let Some(ref url) = ev.public_url {
+                                state.emit_log(
+                                    "info",
+                                    "tunnel",
+                                    format!("tunnel '{}' active at {url}", ev.driver),
+                                );
+                            }
+                        } else if let Some(ref err_msg) = ev.last_error {
+                            state.emit_log(
+                                "warn",
+                                "tunnel",
+                                format!("tunnel '{}' inactive: {err_msg}", ev.driver),
+                            );
+                        }
+                        let _ = state.events_tx.send(DaemonEvent::TunnelStateChanged(
+                            TunnelStatusSnapshot {
+                                active: ev.active,
+                                driver: ev.driver,
+                                public_url: ev.public_url,
+                                profile,
+                                last_error: ev.last_error,
+                            },
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "tunnel status event relay lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    })
 }
 
 /// Runs the Vaulty daemon until Ctrl-C, SIGTERM, or an IPC `Shutdown` request.
@@ -1245,8 +1366,8 @@ fn parse_bridge_line(line: &str) -> BridgeLineAction {
 }
 
 fn resolve_bridge_view(profile: Option<String>, server: Option<String>) -> ExposureView {
-    if let Some(srv) = server {
-        ExposureView::SingleServer(srv)
+    if let Some(server) = server {
+        ExposureView::SingleServer { server, profile }
     } else if let Some(p) = profile {
         if p == "default" {
             ExposureView::DefaultProfile
@@ -1426,7 +1547,17 @@ mod tests {
     fn resolve_bridge_view_maps_server_profile_and_default() {
         assert_eq!(
             resolve_bridge_view(None, Some("github".into())),
-            ExposureView::SingleServer("github".into())
+            ExposureView::SingleServer {
+                server: "github".into(),
+                profile: None,
+            }
+        );
+        assert_eq!(
+            resolve_bridge_view(Some("cloud-safe".into()), Some("github".into())),
+            ExposureView::SingleServer {
+                server: "github".into(),
+                profile: Some("cloud-safe".into()),
+            }
         );
         assert_eq!(
             resolve_bridge_view(Some("cloud-safe".into()), None),
@@ -1905,11 +2036,17 @@ mod tests {
             };
         assert_eq!(status_after.tunnel.profile, "work");
 
-        // 5. Loopback approval URL rejects proxy headers, revokes cleanly, and never enters logs
+        // 5. Loopback approval URL refuses non-pending IDs, rejects proxy headers, revokes cleanly, and never enters logs
         let remote = handle.state().current_remote().unwrap();
-        let url = remote.issue_approval_url("req-synthetic-1", 60).unwrap();
-        assert!(url.starts_with(&format!("http://127.0.0.1:{port}/approve/")));
-        let token = url.rsplit('/').next().unwrap().to_string();
+        assert!(remote.issue_approval_url("req-synthetic-1", 60).is_none());
+        let token = {
+            let srv_guard = handle.state().remote_server.lock().await;
+            srv_guard
+                .as_ref()
+                .unwrap()
+                .approval_tokens()
+                .issue("req-synthetic-1", 60)
+        };
         assert!(!token.is_empty());
 
         // Check proxy header rejection on live daemon HTTP server

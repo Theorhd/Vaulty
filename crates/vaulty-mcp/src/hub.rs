@@ -37,8 +37,14 @@ pub enum ExposureView {
     DefaultProfile,
     /// Exposes a named profile with `<server>__<item>` namespacing.
     Profile(String),
-    /// Exposes a single configured server with bare tool/prompt names.
-    SingleServer(String),
+    /// Exposes a single configured server with bare tool/prompt names under the given profile policy.
+    /// When `profile` is `None`, falls back to the `"default"` profile policy without requiring
+    /// server membership (used by local single-server bridge sessions). When `profile` is `Some`,
+    /// both profile existence and server membership are enforced fail-closed.
+    SingleServer {
+        server: String,
+        profile: Option<String>,
+    },
 }
 
 /// Notification emitted by [`McpHub`], optionally scoped to a specific client session.
@@ -470,19 +476,43 @@ impl McpHub {
                     namespaced: true,
                 })
             }
-            ExposureView::SingleServer(server_id) => {
-                if !cfg.servers.contains_key(server_id) {
+            ExposureView::SingleServer { server, profile } => {
+                if !cfg.servers.contains_key(server) {
                     return Err(McpError::InvalidParams(format!(
-                        "unknown server '{server_id}'"
+                        "unknown server '{server}'"
                     )));
                 }
-                let profile = cfg.profiles.get("default").cloned().unwrap_or_default();
-                Ok(ResolvedView {
-                    profile_name: "default".to_string(),
-                    profile,
-                    servers: vec![server_id.clone()],
-                    namespaced: false,
-                })
+                match profile {
+                    Some(profile_name) => {
+                        let profile_cfg = cfg
+                            .profiles
+                            .get(profile_name)
+                            .ok_or_else(|| {
+                                McpError::InvalidParams(format!("unknown profile '{profile_name}'"))
+                            })?
+                            .clone();
+                        if !profile_cfg.servers.iter().any(|s| s == server) {
+                            return Err(McpError::PolicyDenied(format!(
+                                "server '{server}' is not exposed in profile '{profile_name}'"
+                            )));
+                        }
+                        Ok(ResolvedView {
+                            profile_name: profile_name.clone(),
+                            profile: profile_cfg,
+                            servers: vec![server.clone()],
+                            namespaced: false,
+                        })
+                    }
+                    None => {
+                        let profile_cfg = cfg.profiles.get("default").cloned().unwrap_or_default();
+                        Ok(ResolvedView {
+                            profile_name: "default".to_string(),
+                            profile: profile_cfg,
+                            servers: vec![server.clone()],
+                            namespaced: false,
+                        })
+                    }
+                }
             }
         }
     }
@@ -1464,7 +1494,10 @@ mod tests {
             "summarize"
         );
 
-        let single_ctx = session(ExposureView::SingleServer("notes".to_string()));
+        let single_ctx = session(ExposureView::SingleServer {
+            server: "notes".to_string(),
+            profile: None,
+        });
         let single_prompts = hub
             .handle_request(
                 &single_ctx,
@@ -2191,7 +2224,10 @@ mod tests {
 
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("list_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "list_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(1),
@@ -2202,7 +2238,10 @@ mod tests {
             .await;
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("call_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "call_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(2),
@@ -2213,7 +2252,10 @@ mod tests {
             .await;
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("res_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "res_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(3),
@@ -2224,7 +2266,10 @@ mod tests {
             .await;
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("prompt_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "prompt_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(4),

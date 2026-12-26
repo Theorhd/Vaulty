@@ -258,6 +258,15 @@ impl ApprovalBroker {
             .unwrap_or_default()
     }
 
+    /// Returns `true` if `request_id` is currently waiting for approval.
+    #[must_use]
+    pub fn is_pending(&self, request_id: &str) -> bool {
+        self.pending
+            .lock()
+            .map(|guard| guard.contains_key(request_id))
+            .unwrap_or(false)
+    }
+
     pub fn resolve(&self, request_id: &str, decision: ApprovalDecision) -> bool {
         let removed = self
             .pending

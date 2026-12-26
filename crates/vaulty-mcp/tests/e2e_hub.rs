@@ -559,7 +559,10 @@ async fn e2e_single_server_view_preserves_bare_tool_names_and_enforces_canonical
     let ctx = ClientSessionContext {
         session_id: "sess-single-1".to_string(),
         client_name: "PerServerClient".to_string(),
-        view: ExposureView::SingleServer("browser".to_string()),
+        view: ExposureView::SingleServer {
+            server: "browser".to_string(),
+            profile: None,
+        },
         cwd: None,
         roots: vec![],
     };

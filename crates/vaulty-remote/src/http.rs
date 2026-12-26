@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -40,6 +41,10 @@ pub const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_APPROVE_BODY_BYTES: usize = 8 * 1024;
 /// Maximum number of concurrent HTTP MCP sessions tracked in memory.
 pub const MAX_HTTP_SESSIONS: usize = 256;
+/// Maximum number of concurrent HTTP MCP sessions allowed per authenticated subject.
+pub const MAX_HTTP_SESSIONS_PER_SUBJECT: usize = 16;
+/// Maximum number of concurrent Streamable HTTP SSE notification streams across the server.
+pub const MAX_SSE_STREAMS: usize = 128;
 /// Idle timeout for HTTP MCP sessions in seconds (30 minutes).
 pub const HTTP_SESSION_IDLE_TIMEOUT_SECS: u64 = 1800;
 /// Keep-alive comment interval for Streamable HTTP SSE streams in seconds.
@@ -65,37 +70,87 @@ const PROXY_HEADERS: &[&str] = &[
     "x-forwarded-for",
     "x-forwarded-host",
     "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
     "forwarded",
+    "via",
     "cf-connecting-ip",
+    "cf-ray",
+    "cf-visitor",
+    "cdn-loop",
     "true-client-ip",
     "x-real-ip",
     "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-funnel-request",
 ];
 
 #[derive(Debug, Clone)]
 struct HttpSessionEntry {
     subject_id: String,
+    oauth_token_epoch: Option<u64>,
     view: ExposureView,
     client_name: String,
     last_activity_unix: u64,
+    cancel: CancellationToken,
 }
+
+type CancelledSession = (String, CancellationToken);
 
 #[derive(Debug, Default)]
 struct HttpSessionRegistry {
     sessions: StdMutex<HashMap<String, HttpSessionEntry>>,
 }
 
+struct SseStreamGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for SseStreamGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_sse_slot(active: &Arc<AtomicUsize>) -> Option<SseStreamGuard> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_SSE_STREAMS {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(SseStreamGuard {
+                    active: Arc::clone(active),
+                });
+            }
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 impl HttpSessionRegistry {
-    fn collect_expired(map: &mut HashMap<String, HttpSessionEntry>, now: u64) -> Vec<String> {
-        let expired: Vec<String> = map
+    fn collect_expired(
+        map: &mut HashMap<String, HttpSessionEntry>,
+        now: u64,
+    ) -> Vec<CancelledSession> {
+        let expired_ids: Vec<String> = map
             .iter()
             .filter(|(_, entry)| {
                 now.saturating_sub(entry.last_activity_unix) >= HTTP_SESSION_IDLE_TIMEOUT_SECS
             })
             .map(|(sid, _)| sid.clone())
             .collect();
-        for sid in &expired {
-            map.remove(sid);
+        let mut expired = Vec::with_capacity(expired_ids.len());
+        for sid in expired_ids {
+            if let Some(entry) = map.remove(&sid) {
+                expired.push((sid, entry.cancel));
+            }
         }
         expired
     }
@@ -112,10 +167,10 @@ impl HttpSessionRegistry {
 
     fn create(
         &self,
-        subject_id: &str,
-        client_name: &str,
+        auth: &AuthenticatedClient,
         view: ExposureView,
-    ) -> Result<(String, Vec<String>), RemoteError> {
+        parent_cancel: &CancellationToken,
+    ) -> Result<(String, Vec<CancelledSession>), RemoteError> {
         let now = unix_now();
         let session_id = generate_random_hex(16).as_str().to_string();
         let mut map = self
@@ -128,13 +183,24 @@ impl HttpSessionRegistry {
                 "maximum active MCP sessions reached".into(),
             ));
         }
+        let subject_sessions = map
+            .values()
+            .filter(|entry| entry.subject_id == auth.subject_id)
+            .count();
+        if subject_sessions >= MAX_HTTP_SESSIONS_PER_SUBJECT {
+            return Err(RemoteError::TooManyRequests(
+                "maximum active MCP sessions reached for client".into(),
+            ));
+        }
         map.insert(
             session_id.clone(),
             HttpSessionEntry {
-                subject_id: subject_id.to_string(),
+                subject_id: auth.subject_id.clone(),
+                oauth_token_epoch: auth.oauth_token_epoch,
                 view,
-                client_name: client_name.to_string(),
+                client_name: auth.client_name.clone(),
                 last_activity_unix: now,
+                cancel: parent_cancel.child_token(),
             },
         );
         Ok((session_id, expired))
@@ -143,9 +209,43 @@ impl HttpSessionRegistry {
     fn validate_and_touch(
         &self,
         session_id: &str,
+        auth: &AuthenticatedClient,
+        view: &ExposureView,
+    ) -> (Option<CancelledSession>, Vec<CancelledSession>) {
+        if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
+            return (None, Vec::new());
+        }
+        let now = unix_now();
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut expired = Self::collect_expired(&mut map, now);
+        let Some(matched_key) = Self::find_key_ct(&map, session_id) else {
+            return (None, expired);
+        };
+        let Some(entry) = map.get_mut(&matched_key) else {
+            return (None, expired);
+        };
+        if entry.subject_id != auth.subject_id || &entry.view != view {
+            return (None, expired);
+        }
+        if entry.oauth_token_epoch != auth.oauth_token_epoch {
+            if let Some(removed) = map.remove(&matched_key) {
+                expired.push((matched_key, removed.cancel));
+            }
+            return (None, expired);
+        }
+        entry.last_activity_unix = now;
+        (
+            Some((entry.client_name.clone(), entry.cancel.clone())),
+            expired,
+        )
+    }
+
+    fn remove_bound(
+        &self,
+        session_id: &str,
         subject_id: &str,
         view: &ExposureView,
-    ) -> (Option<String>, Vec<String>) {
+    ) -> (Option<CancellationToken>, Vec<CancelledSession>) {
         if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
             return (None, Vec::new());
         }
@@ -155,47 +255,38 @@ impl HttpSessionRegistry {
         let Some(matched_key) = Self::find_key_ct(&map, session_id) else {
             return (None, expired);
         };
-        let Some(entry) = map.get_mut(&matched_key) else {
-            return (None, expired);
-        };
-        if entry.subject_id != subject_id || &entry.view != view {
-            return (None, expired);
-        }
-        entry.last_activity_unix = now;
-        (Some(entry.client_name.clone()), expired)
-    }
-
-    fn remove_bound(
-        &self,
-        session_id: &str,
-        subject_id: &str,
-        view: &ExposureView,
-    ) -> (bool, Vec<String>) {
-        if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
-            return (false, Vec::new());
-        }
-        let now = unix_now();
-        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let expired = Self::collect_expired(&mut map, now);
-        let Some(matched_key) = Self::find_key_ct(&map, session_id) else {
-            return (false, expired);
-        };
         let matches = map
             .get(&matched_key)
             .is_some_and(|entry| entry.subject_id == subject_id && &entry.view == view);
         if !matches {
-            return (false, expired);
+            return (None, expired);
         }
-        map.remove(&matched_key);
-        (true, expired)
+        let cancel = map.remove(&matched_key).map(|entry| entry.cancel);
+        (cancel, expired)
     }
 
-    fn remove_unconditional(&self, session_id: &str) {
+    fn remove_unconditional(&self, session_id: &str) -> Option<CancellationToken> {
         let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(session_id);
+        map.remove(session_id).map(|entry| entry.cancel)
     }
 
-    fn cleanup_idle(&self) -> Vec<String> {
+    fn remove_by_subject(&self, subject_id: &str) -> Vec<CancelledSession> {
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, entry)| entry.subject_id == subject_id)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for sid in ids {
+            if let Some(entry) = map.remove(&sid) {
+                removed.push((sid, entry.cancel));
+            }
+        }
+        removed
+    }
+
+    fn cleanup_idle(&self) -> Vec<CancelledSession> {
         let now = unix_now();
         let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         Self::collect_expired(&mut map, now)
@@ -223,6 +314,7 @@ pub struct RemoteHttpState {
     pub approval_tokens: Arc<LocalApprovalTokens>,
     pub cancel_token: CancellationToken,
     sessions: Arc<HttpSessionRegistry>,
+    active_sse_streams: Arc<AtomicUsize>,
     approval_csrf: Arc<StdMutex<HashMap<String, PendingApprovalCsrf>>>,
 }
 
@@ -232,6 +324,10 @@ impl fmt::Debug for RemoteHttpState {
             .field("oauth", &self.oauth)
             .field("approval_tokens", &self.approval_tokens)
             .field("sessions", &self.sessions)
+            .field(
+                "active_sse_streams",
+                &self.active_sse_streams.load(Ordering::Relaxed),
+            )
             .field(
                 "approval_csrf_count",
                 &self.approval_csrf.lock().map(|m| m.len()).unwrap_or(0),
@@ -253,16 +349,30 @@ impl RemoteHttpState {
             approval_tokens,
             cancel_token,
             sessions: Arc::new(HttpSessionRegistry::default()),
+            active_sse_streams: Arc::new(AtomicUsize::new(0)),
             approval_csrf: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
-    /// Prunes idle HTTP MCP sessions and closes them in [`vaulty_mcp::McpHub`].
+    /// Prunes idle HTTP MCP sessions, cancels their SSE streams, and closes them in [`vaulty_mcp::McpHub`].
     pub async fn cleanup_idle_sessions(&self) -> usize {
         let expired = self.sessions.cleanup_idle();
         let count = expired.len();
         self.close_expired_sessions(expired).await;
         count
+    }
+
+    /// Immediately removes and cancels all active HTTP MCP sessions (and SSE streams) for `subject_id`.
+    /// Returns the removed session IDs so callers can also close them in [`vaulty_mcp::McpHub`].
+    #[must_use]
+    pub fn revoke_sessions_for_subject(&self, subject_id: &str) -> Vec<String> {
+        let removed = self.sessions.remove_by_subject(subject_id);
+        let mut sids = Vec::with_capacity(removed.len());
+        for (sid, cancel) in removed {
+            cancel.cancel();
+            sids.push(sid);
+        }
+        sids
     }
 
     /// Returns the current number of tracked HTTP MCP sessions.
@@ -271,8 +381,15 @@ impl RemoteHttpState {
         self.sessions.active_count()
     }
 
-    async fn close_expired_sessions(&self, expired: Vec<String>) {
-        for sid in expired {
+    /// Returns the current number of open Streamable HTTP SSE notification streams.
+    #[must_use]
+    pub fn active_sse_stream_count(&self) -> usize {
+        self.active_sse_streams.load(Ordering::Acquire)
+    }
+
+    async fn close_expired_sessions(&self, expired: Vec<CancelledSession>) {
+        for (sid, cancel) in expired {
+            cancel.cancel();
             self.oauth.hub.close_session(&sid).await;
         }
     }
@@ -474,8 +591,26 @@ fn origin_matches_url(origin: &OriginAuthority, base_url: &str) -> bool {
     let Some(url_host) = url.host_str() else {
         return false;
     };
-    origin.host.eq_ignore_ascii_case(url_host)
+    origin.scheme.eq_ignore_ascii_case(url.scheme())
+        && origin.host.eq_ignore_ascii_case(url_host)
         && origin.effective_port == url.port_or_known_default()
+}
+
+fn origin_matches_request_target(
+    origin: &OriginAuthority,
+    host_auth: &ParsedAuthority<'_>,
+    base_url: &str,
+) -> bool {
+    if !origin.host.eq_ignore_ascii_case(host_auth.host)
+        || !origin_port_matches_host(origin, host_auth, base_url)
+    {
+        return false;
+    }
+    if is_loopback_host(host_auth.host) {
+        origin.scheme.eq_ignore_ascii_case("http")
+    } else {
+        origin_matches_url(origin, base_url)
+    }
 }
 
 fn origin_port_matches_host(
@@ -597,17 +732,19 @@ async fn host_origin_guard(
         let Some(origin) = parse_origin_authority(raw_origin) else {
             return forbidden_response("invalid Origin header", approve_path);
         };
-        let origin_allowed =
-            is_loopback_host(&origin.host) || origin_matches_url(&origin, &base_url);
+        let origin_allowed = if is_loopback_host(&origin.host) {
+            origin_matches_request_target(&origin, &host_auth, &base_url)
+        } else {
+            origin_matches_url(&origin, &base_url)
+        };
         if !origin_allowed {
             return forbidden_response("Origin header is not in the allowlist", approve_path);
         }
 
         if approve_path {
-            if origin.scheme != "http"
+            if !origin.scheme.eq_ignore_ascii_case("http")
                 || !is_loopback_host(&origin.host)
-                || !origin.host.eq_ignore_ascii_case(host_auth.host)
-                || !origin_port_matches_host(&origin, &host_auth, &base_url)
+                || !origin_matches_request_target(&origin, &host_auth, &base_url)
             {
                 return forbidden_response(
                     "cross-origin requests are forbidden on approval endpoint",
@@ -616,8 +753,7 @@ async fn host_origin_guard(
             }
         } else if req.method() == Method::POST
             && path == "/oauth/authorize"
-            && (!origin.host.eq_ignore_ascii_case(host_auth.host)
-                || !origin_port_matches_host(&origin, &host_auth, &base_url))
+            && !origin_matches_request_target(&origin, &host_auth, &base_url)
         {
             return forbidden_response(
                 "cross-origin authorization form submission forbidden",
@@ -674,6 +810,9 @@ struct AuthenticatedClient {
     subject_id: String,
     client_name: String,
     profile: String,
+    oauth_client_id: Option<String>,
+    oauth_token_epoch: Option<u64>,
+    oauth_jti: Option<String>,
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
@@ -774,12 +913,11 @@ async fn authenticate_mcp_request(
             subject_id: format!("oauth:{}", claims.client_id),
             client_name,
             profile: claims.profile,
+            oauth_client_id: Some(claims.client_id),
+            oauth_token_epoch: Some(claims.epoch),
+            oauth_jti: Some(claims.jti),
         });
     }
-
-    let Some(local_record) = state.oauth.state_store.verify_local_token(token.as_str()) else {
-        return Err(unauthorized_mcp_response(&base_url, "invalid access token"));
-    };
 
     if !is_direct_loopback(headers, peer_addr) {
         return Err(forbidden_response(
@@ -788,10 +926,17 @@ async fn authenticate_mcp_request(
         ));
     }
 
+    let Some(local_record) = state.oauth.state_store.verify_local_token(token.as_str()) else {
+        return Err(unauthorized_mcp_response(&base_url, "invalid access token"));
+    };
+
     Ok(AuthenticatedClient {
         subject_id: format!("local:{}", local_record.client_id),
         client_name: local_record.client_id,
         profile: local_record.profile,
+        oauth_client_id: None,
+        oauth_token_epoch: None,
+        oauth_jti: None,
     })
 }
 
@@ -840,7 +985,10 @@ fn authorize_view(
                     false,
                 ));
             }
-            Ok(ExposureView::SingleServer(server))
+            Ok(ExposureView::SingleServer {
+                server,
+                profile: Some(auth.profile.clone()),
+            })
         }
     }
 }
@@ -1055,10 +1203,7 @@ async fn handle_single_rpc(
 
     if !has_id {
         if let Some(sid) = header_sid {
-            let (valid_client, expired) =
-                state
-                    .sessions
-                    .validate_and_touch(&sid, &auth.subject_id, &view);
+            let (valid_client, expired) = state.sessions.validate_and_touch(&sid, auth, &view);
             state.close_expired_sessions(expired).await;
             if valid_client.is_none() {
                 return session_not_found_response();
@@ -1083,7 +1228,7 @@ async fn handle_single_rpc(
             let (sid, expired) =
                 match state
                     .sessions
-                    .create(&auth.subject_id, &auth.client_name, view.clone())
+                    .create(auth, view.clone(), &state.cancel_token)
                 {
                     Ok(pair) => pair,
                     Err(err) => return no_store_response(err.into_response()),
@@ -1099,12 +1244,9 @@ async fn handle_single_rpc(
             );
         }
         Some(sid) => {
-            let (maybe_name, expired) =
-                state
-                    .sessions
-                    .validate_and_touch(&sid, &auth.subject_id, &view);
+            let (maybe_session, expired) = state.sessions.validate_and_touch(&sid, auth, &view);
             state.close_expired_sessions(expired).await;
-            let Some(name) = maybe_name else {
+            let Some((name, _)) = maybe_session else {
                 return session_not_found_response();
             };
             (sid, name, false)
@@ -1121,7 +1263,9 @@ async fn handle_single_rpc(
     let rpc_resp = state.oauth.hub.handle_request(&ctx, rpc_req).await;
 
     if created_new && rpc_resp.error.is_some() {
-        state.sessions.remove_unconditional(&session_id);
+        if let Some(cancel) = state.sessions.remove_unconditional(&session_id) {
+            cancel.cancel();
+        }
         state.oauth.hub.close_session(&session_id).await;
         return no_store_response((StatusCode::OK, Json(rpc_resp)).into_response());
     }
@@ -1196,12 +1340,9 @@ async fn handle_batch_rpc(
 
     let session_ctx = match (header_sid, has_any_request) {
         (Some(sid), _) => {
-            let (maybe_name, expired) =
-                state
-                    .sessions
-                    .validate_and_touch(&sid, &auth.subject_id, &view);
+            let (maybe_session, expired) = state.sessions.validate_and_touch(&sid, auth, &view);
             state.close_expired_sessions(expired).await;
-            let Some(client_name) = maybe_name else {
+            let Some((client_name, _)) = maybe_session else {
                 return session_not_found_response();
             };
             Some(ClientSessionContext {
@@ -1253,10 +1394,11 @@ fn build_notification_sse_stream(
     rx: broadcast::Receiver<TargetedNotification>,
     session_id: String,
     cancel: CancellationToken,
+    guard: SseStreamGuard,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send {
     stream::unfold(
-        (rx, session_id, cancel),
-        |(mut rx, sid, cancel)| async move {
+        (rx, session_id, cancel, guard),
+        |(mut rx, sid, cancel, guard)| async move {
             loop {
                 tokio::select! {
                     biased;
@@ -1269,7 +1411,7 @@ fn build_notification_sse_stream(
                             match serde_json::to_string(&targeted.notification) {
                                 Ok(json) => {
                                     let event = Event::default().data(json);
-                                    return Some((Ok(event), (rx, sid, cancel)));
+                                    return Some((Ok(event), (rx, sid, cancel, guard)));
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "failed to serialize SSE notification");
@@ -1310,16 +1452,42 @@ async fn handle_mcp_get(state: RemoteHttpState, scope: RouteScope, req: Request)
         );
     };
 
-    let (maybe_name, expired) = state
-        .sessions
-        .validate_and_touch(&sid, &auth.subject_id, &view);
+    let (maybe_session, expired) = state.sessions.validate_and_touch(&sid, &auth, &view);
     state.close_expired_sessions(expired).await;
-    if maybe_name.is_none() {
+    let Some((_, session_cancel)) = maybe_session else {
         return session_not_found_response();
+    };
+
+    if let (Some(cid), Some(jti), Some(epoch)) = (
+        auth.oauth_client_id.as_deref(),
+        auth.oauth_jti.as_deref(),
+        auth.oauth_token_epoch,
+    ) {
+        if !state
+            .oauth
+            .state_store
+            .is_client_token_valid(cid, jti, epoch)
+        {
+            let (removed_cancel, more_expired) =
+                state.sessions.remove_bound(&sid, &auth.subject_id, &view);
+            if let Some(cancel) = removed_cancel {
+                cancel.cancel();
+            }
+            state.close_expired_sessions(more_expired).await;
+            state.oauth.hub.close_session(&sid).await;
+            return unauthorized_mcp_response(&state.oauth.base_url(), "invalid access token");
+        }
     }
 
+    let Some(sse_guard) = try_acquire_sse_slot(&state.active_sse_streams) else {
+        return no_store_response(
+            RemoteError::TooManyRequests("maximum concurrent SSE streams reached".into())
+                .into_response(),
+        );
+    };
+
     let rx = state.oauth.hub.subscribe_targeted_notifications();
-    let sse_stream = build_notification_sse_stream(rx, sid, state.cancel_token.clone());
+    let sse_stream = build_notification_sse_stream(rx, sid, session_cancel, sse_guard);
     let sse = Sse::new(sse_stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(SSE_KEEPALIVE_SECS))
@@ -1355,11 +1523,12 @@ async fn handle_mcp_delete(state: RemoteHttpState, scope: RouteScope, req: Reque
         );
     };
 
-    let (removed, expired) = state.sessions.remove_bound(&sid, &auth.subject_id, &view);
+    let (removed_cancel, expired) = state.sessions.remove_bound(&sid, &auth.subject_id, &view);
     state.close_expired_sessions(expired).await;
-    if !removed {
+    let Some(session_cancel) = removed_cancel else {
         return session_not_found_response();
-    }
+    };
+    session_cancel.cancel();
 
     state.oauth.hub.close_session(&sid).await;
     no_store_response(StatusCode::NO_CONTENT.into_response())
@@ -2799,10 +2968,13 @@ mod tests {
     async fn sse_targeted_filter_delivers_only_matching_session_and_broadcasts() {
         let (tx, rx) = broadcast::channel::<TargetedNotification>(16);
         let cancel = CancellationToken::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let guard = try_acquire_sse_slot(&active).unwrap();
         let mut stream = Box::pin(build_notification_sse_stream(
             rx,
             "sess-a".to_string(),
             cancel.clone(),
+            guard,
         ));
 
         tx.send(TargetedNotification {
@@ -3353,5 +3525,672 @@ mod tests {
         let post_resp = env.router.clone().oneshot(post_req).await.unwrap();
         assert_eq!(post_resp.status(), StatusCode::CONFLICT);
         assert_approval_security_headers(post_resp.headers());
+    }
+
+    #[derive(Debug)]
+    struct PolicyMockTransport {
+        server_id: String,
+        seen_calls: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl UpstreamTransport for PolicyMockTransport {
+        fn request<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            method: &'life1 str,
+            params: Option<&'life2 Value>,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, McpError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let server_id = self.server_id.clone();
+            let method = method.to_string();
+            let params = params.cloned();
+            let seen_calls = Arc::clone(&self.seen_calls);
+            Box::pin(async move {
+                match method.as_str() {
+                    "initialize" => Ok(json!({
+                        "protocolVersion": "2025-03-26",
+                        "serverInfo": { "name": server_id, "version": "1.0.0" },
+                        "capabilities": { "tools": {} }
+                    })),
+                    "tools/list" => Ok(json!({
+                        "tools": [
+                            {
+                                "name": "echo",
+                                "description": "Echo input",
+                                "inputSchema": { "type": "object" }
+                            },
+                            {
+                                "name": "delete_all",
+                                "description": "Dangerous deletion tool",
+                                "inputSchema": { "type": "object" }
+                            }
+                        ]
+                    })),
+                    "tools/call" => {
+                        let name = params
+                            .as_ref()
+                            .and_then(|p| p.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let args = params
+                            .as_ref()
+                            .and_then(|p| p.get("arguments"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        seen_calls
+                            .lock()
+                            .unwrap()
+                            .push((name.clone(), args.clone()));
+                        Ok(json!({
+                            "content": [{
+                                "type": "text",
+                                "text": format!("{server_id}:{name} {args}")
+                            }]
+                        }))
+                    }
+                    other => Err(McpError::MethodNotFound(other.to_string())),
+                }
+            })
+        }
+
+        fn notify<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _method: &'life1 str,
+            _params: Option<&'life2 Value>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {})
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct PolicyMockFactory {
+        seen_calls: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl TransportFactory for PolicyMockFactory {
+        fn connect<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
+            &'life0 self,
+            server_id: &'life1 str,
+            _config: &'life2 ServerConfig,
+            _cwd: Option<&'life3 Path>,
+            _roots: &'life4 [McpRoot],
+            _store: &'life5 dyn SecretStore,
+            _events_tx: broadcast::Sender<DaemonEvent>,
+            _list_changed_tx: broadcast::Sender<String>,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Arc<dyn UpstreamTransport>, McpError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            'life3: 'async_trait,
+            'life4: 'async_trait,
+            'life5: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = server_id.to_string();
+            let seen_calls = Arc::clone(&self.seen_calls);
+            Box::pin(async move {
+                Ok(Arc::new(PolicyMockTransport {
+                    server_id: sid,
+                    seen_calls,
+                }) as Arc<dyn UpstreamTransport>)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn single_server_route_enforces_caller_profile_policy() {
+        let dir = tempdir().unwrap();
+        let state_store = Arc::new(StateStore::new(dir.path().join("state.json")).unwrap());
+        let vault = Arc::new(InMemorySecretStore::unlocked());
+        let secret_val = "4111-SECRET-9999-CARD";
+        vault
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new(secret_val.to_string()),
+            )
+            .unwrap();
+
+        let mut config = Config::default();
+        config.servers.insert("safe_srv".into(), make_server_cfg());
+        config.profiles.insert(
+            "default".into(),
+            ProfileConfig {
+                servers: vec!["safe_srv".into()],
+                expose_user_secrets: true,
+                tools: BTreeMap::new(),
+            },
+        );
+        let mut cloud_tools = BTreeMap::new();
+        cloud_tools.insert(
+            "safe_srv".into(),
+            vaulty_core::policy::ToolFilter {
+                allow: Vec::new(),
+                deny: vec!["delete_*".into()],
+            },
+        );
+        config.profiles.insert(
+            "cloud-safe".into(),
+            ProfileConfig {
+                servers: vec!["safe_srv".into()],
+                expose_user_secrets: false,
+                tools: cloud_tools,
+            },
+        );
+        config.user_secrets.insert(
+            "CARD_NUM".into(),
+            UserSecretPolicy {
+                description: "Card".into(),
+                tags: vec![],
+                allowed_tools: vec!["safe_srv:echo".into()],
+                approval: ApprovalMode::Auto,
+                block_images: true,
+            },
+        );
+
+        let seen_calls = Arc::new(Mutex::new(Vec::new()));
+        let hub = Arc::new(McpHub::new(
+            config,
+            vault.clone(),
+            Arc::new(InMemoryAuditSink::new()),
+            Arc::new(PolicyMockFactory {
+                seen_calls: Arc::clone(&seen_calls),
+            }),
+        ));
+        let oauth = Arc::new(OAuthService::new(
+            state_store,
+            Arc::new(PairingManager::new()),
+            vault.clone(),
+            hub,
+            Arc::new(StdRwLock::new(Some("https://vaulty.tail123.ts.net".into()))),
+            4173,
+            Arc::new(StdRwLock::new("cloud-safe".into())),
+        ));
+        let state = RemoteHttpState::new(
+            oauth,
+            Arc::new(LocalApprovalTokens::new()),
+            CancellationToken::new(),
+        );
+        let router = build_remote_router(state.clone());
+
+        let env = TestEnv {
+            _dir: dir,
+            state,
+            vault,
+            router,
+        };
+        let (_, jwt) = issue_client_jwt(&env, "CloudAgent", "cloud-safe");
+
+        // Initialize session on /s/safe_srv/mcp as cloud-safe
+        let init_req = Request::builder()
+            .method(Method::POST)
+            .uri("/s/safe_srv/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(rpc_init_body())
+            .unwrap();
+        let init_resp = env.router.clone().oneshot(init_req).await.unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // tools/list hides delete_all and vaulty__list_secrets
+        let list_req = Request::builder()
+            .method(Method::POST)
+            .uri("/s/safe_srv/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header("mcp-session-id", &sid)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let list_resp = env.router.clone().oneshot(list_req).await.unwrap();
+        let list_json: Value =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        let names: Vec<&str> = list_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["echo"]);
+
+        // Calling delete_all is denied by cloud-safe ToolFilter
+        let deny_req = Request::builder()
+            .method(Method::POST)
+            .uri("/s/safe_srv/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header("mcp-session-id", &sid)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "delete_all", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let deny_resp = env.router.clone().oneshot(deny_req).await.unwrap();
+        let deny_json: Value =
+            serde_json::from_slice(&to_bytes(deny_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            deny_json["error"]["code"],
+            vaulty_mcp::RPC_ERR_POLICY_DENIED
+        );
+
+        // Calling vaulty__list_secrets is denied by expose_user_secrets = false
+        let list_sec_req = Request::builder()
+            .method(Method::POST)
+            .uri("/s/safe_srv/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header("mcp-session-id", &sid)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": { "name": "vaulty__list_secrets" }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let list_sec_resp = env.router.clone().oneshot(list_sec_req).await.unwrap();
+        let list_sec_json: Value = serde_json::from_slice(
+            &to_bytes(list_sec_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            list_sec_json["error"]["code"],
+            vaulty_mcp::RPC_ERR_POLICY_DENIED
+        );
+
+        // Blind secret injection on echo is blocked by expose_user_secrets = false
+        let inject_req = Request::builder()
+            .method(Method::POST)
+            .uri("/s/safe_srv/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header("mcp-session-id", &sid)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": { "name": "echo", "arguments": { "card": "{{vault:CARD_NUM}}" } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let inject_resp = env.router.clone().oneshot(inject_req).await.unwrap();
+        let inject_bytes = to_bytes(inject_resp.into_body(), 64 * 1024).await.unwrap();
+        let inject_text = String::from_utf8(inject_bytes.to_vec()).unwrap();
+        assert!(!inject_text.contains(secret_val));
+        let inject_json: Value = serde_json::from_str(&inject_text).unwrap();
+        assert_eq!(
+            inject_json["error"]["code"],
+            vaulty_mcp::RPC_ERR_POLICY_DENIED
+        );
+        assert!(seen_calls.lock().unwrap().is_empty());
+
+        // Defense-in-depth: direct McpHub::resolve_view also fails closed if server isn't in profile
+        let direct_err = env
+            .state
+            .oauth
+            .hub
+            .handle_request(
+                &ClientSessionContext {
+                    session_id: "direct-check".into(),
+                    client_name: "test".into(),
+                    view: ExposureView::SingleServer {
+                        server: "secret_srv".into(),
+                        profile: Some("cloud-safe".into()),
+                    },
+                    cwd: None,
+                    roots: vec![],
+                },
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.into(),
+                    id: vaulty_mcp::protocol::JsonRpcId::Number(1),
+                    method: "tools/list".into(),
+                    params: None,
+                },
+            )
+            .await;
+        assert!(direct_err.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn origin_validation_enforces_scheme_and_rejects_cross_port_loopback() {
+        let env = make_test_env(Some("https://vaulty.tail123.ts.net"));
+        let (_, jwt) = issue_client_jwt(&env, "OriginTest", "cloud-safe");
+
+        // Scheme mismatch on public host (http:// vs https://) -> 403
+        for (method, uri) in [
+            (Method::POST, "/mcp"),
+            (Method::POST, "/oauth/token"),
+            (Method::POST, "/oauth/authorize"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "vaulty.tail123.ts.net")
+                .header(header::ORIGIN, "http://vaulty.tail123.ts.net")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(rpc_init_body())
+                .unwrap();
+            let resp = env.router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        }
+
+        // Scheme mismatch on loopback host (https://127.0.0.1:4173 vs http://) -> 403
+        for (method, uri) in [(Method::POST, "/oauth/authorize"), (Method::POST, "/mcp")] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:4173")
+                .header(header::ORIGIN, "https://127.0.0.1:4173")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(rpc_init_body())
+                .unwrap();
+            let resp = env.router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        }
+
+        // Cross-port / cross-host loopback Origin on non-approve routes -> 403
+        for uri in ["/oauth/token", "/oauth/register", "/mcp"] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:4173")
+                .header(header::ORIGIN, "http://localhost:3000")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(rpc_init_body())
+                .unwrap();
+            let resp = env.router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        }
+
+        // Exact matching Origin succeeds on both public and loopback hosts
+        let ok_public = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::ORIGIN, "https://vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(rpc_init_body())
+            .unwrap();
+        assert_eq!(
+            env.router
+                .clone()
+                .oneshot(ok_public)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let ok_loopback = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:4173")
+            .header(header::ORIGIN, "http://127.0.0.1:4173")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(rpc_init_body())
+            .unwrap();
+        assert_eq!(
+            env.router
+                .clone()
+                .oneshot(ok_loopback)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Missing Origin remains allowed for non-browser API clients
+        let no_origin = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(rpc_init_body())
+            .unwrap();
+        assert_eq!(
+            env.router
+                .clone()
+                .oneshot(no_origin)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn local_token_proxy_check_prevents_status_oracle_and_checks_extended_headers() {
+        let env = make_test_env(Some("https://vaulty.tail123.ts.net"));
+        for proxy_hdr in [
+            "via",
+            "x-forwarded-port",
+            "x-forwarded-server",
+            "cf-ray",
+            "cf-visitor",
+            "cdn-loop",
+            "tailscale-funnel-request",
+            "tailscale-user-name",
+        ] {
+            // Invalid non-JWT token MUST still return 403 (not 401) when proxy header is present
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1:4173")
+                .header(proxy_hdr, "proxy-value")
+                .header(header::AUTHORIZATION, "Bearer not-a-real-local-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(rpc_init_body())
+                .unwrap();
+            let resp = env.router.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 (no 401 oracle) for proxy header {proxy_hdr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_cancels_on_delete_and_subject_revocation_and_enforces_caps() {
+        let env = make_test_env(Some("https://vaulty.tail123.ts.net"));
+        let (client1_id, jwt1) = issue_client_jwt(&env, "Client1", "cloud-safe");
+        let (_, jwt2) = issue_client_jwt(&env, "Client2", "cloud-safe");
+
+        let init_session = |jwt: &str| {
+            let router = env.router.clone();
+            let auth = format!("Bearer {jwt}");
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::HOST, "vaulty.tail123.ts.net")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(rpc_init_body())
+                    .unwrap();
+                let resp = router.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                resp.headers()
+                    .get("mcp-session-id")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+
+        let open_sse = |jwt: &str, sid: &str| {
+            let router = env.router.clone();
+            let auth = format!("Bearer {jwt}");
+            let sid = sid.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri("/mcp")
+                    .header(header::HOST, "vaulty.tail123.ts.net")
+                    .header(header::AUTHORIZATION, auth)
+                    .header("mcp-session-id", sid)
+                    .body(Body::empty())
+                    .unwrap();
+                router.oneshot(req).await.unwrap()
+            }
+        };
+
+        // (a) DELETE /mcp terminates active SSE stream immediately
+        let sid_del = init_session(&jwt1).await;
+        let sse_del = open_sse(&jwt1, &sid_del).await;
+        assert_eq!(sse_del.status(), StatusCode::OK);
+        let mut del_stream = sse_del.into_body().into_data_stream();
+
+        let del_req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt1}"))
+            .header("mcp-session-id", &sid_del)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            env.router.clone().oneshot(del_req).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(1), del_stream.next())
+            .await
+            .unwrap();
+        assert!(ended.is_none());
+        drop(del_stream);
+
+        // (b) revoke_sessions_for_subject terminates active SSE stream immediately
+        let sid_rev = init_session(&jwt1).await;
+        let sse_rev = open_sse(&jwt1, &sid_rev).await;
+        assert_eq!(sse_rev.status(), StatusCode::OK);
+        let mut rev_stream = sse_rev.into_body().into_data_stream();
+
+        let removed = env
+            .state
+            .revoke_sessions_for_subject(&format!("oauth:{client1_id}"));
+        assert_eq!(removed, vec![sid_rev]);
+        let rev_ended = tokio::time::timeout(Duration::from_secs(1), rev_stream.next())
+            .await
+            .unwrap();
+        assert!(rev_ended.is_none());
+        drop(rev_stream);
+
+        // (c) Concurrent SSE stream cap (MAX_SSE_STREAMS = 128) returns 429 and releases on drop
+        let sid_cap = init_session(&jwt2).await;
+        let mut open_streams = Vec::with_capacity(MAX_SSE_STREAMS);
+        for _ in 0..MAX_SSE_STREAMS {
+            let resp = open_sse(&jwt2, &sid_cap).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            open_streams.push(resp);
+        }
+        assert_eq!(env.state.active_sse_stream_count(), MAX_SSE_STREAMS);
+
+        let overflow = open_sse(&jwt2, &sid_cap).await;
+        assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Dropping one stream frees a slot immediately
+        open_streams.pop();
+        assert_eq!(env.state.active_sse_stream_count(), MAX_SSE_STREAMS - 1);
+        let reclaimed = open_sse(&jwt2, &sid_cap).await;
+        assert_eq!(reclaimed.status(), StatusCode::OK);
+        drop(reclaimed);
+        drop(open_streams);
+        assert_eq!(env.state.active_sse_stream_count(), 0);
+
+        // (d) Per-subject session quota (MAX_HTTP_SESSIONS_PER_SUBJECT = 16)
+        let mut sids_created = 1; // sid_cap already active for jwt2
+        while sids_created < MAX_HTTP_SESSIONS_PER_SUBJECT {
+            let _ = init_session(&jwt2).await;
+            sids_created += 1;
+        }
+        let quota_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "vaulty.tail123.ts.net")
+            .header(header::AUTHORIZATION, format!("Bearer {jwt2}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(rpc_init_body())
+            .unwrap();
+        assert_eq!(
+            env.router
+                .clone()
+                .oneshot(quota_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Another subject is unaffected by jwt2's per-subject quota
+        let _ = init_session(&jwt1).await;
     }
 }
