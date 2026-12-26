@@ -6,6 +6,7 @@ members = [
     "crates/vaulty-mcp",
     "crates/vaulty-clients",
     "crates/vaulty-cli",
+    "crates/vaulty-remote",
 ]
 
 [workspace.package]
@@ -19,9 +20,12 @@ aho-corasick = "1"
 anyhow = "1"
 argon2 = "0.5"
 async-trait = "0.1"
+axum = "0.8"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2"
+futures-util = "0.3"
 hex = "0.4"
 keyring = "3"
 percent-encoding = "2"
@@ -30,12 +34,14 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "signal"] }
 tokio-util = "0.7"
 toml = "0.8"
 toml_edit = "0.22"
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1", features = ["derive"] }
