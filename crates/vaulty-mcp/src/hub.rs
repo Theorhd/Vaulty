@@ -41,6 +41,13 @@ pub enum ExposureView {
     SingleServer(String),
 }
 
+/// Notification emitted by [`McpHub`], optionally scoped to a specific client session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetedNotification {
+    pub session_id: Option<String>,
+    pub notification: JsonRpcNotification,
+}
+
 /// Per-client session metadata passed to [`McpHub::handle_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientSessionContext {
@@ -103,13 +110,21 @@ fn make_notification(method: &str, params: Option<Value>) -> JsonRpcNotification
     }
 }
 
-fn emit_list_changed_notifications(tx: &broadcast::Sender<JsonRpcNotification>) {
+fn emit_list_changed_notifications(
+    tx: &broadcast::Sender<JsonRpcNotification>,
+    targeted_tx: &broadcast::Sender<TargetedNotification>,
+) {
     for method in [
         "notifications/tools/list_changed",
         "notifications/resources/list_changed",
         "notifications/prompts/list_changed",
     ] {
-        let _ = tx.send(make_notification(method, None));
+        let notif = make_notification(method, None);
+        let _ = tx.send(notif.clone());
+        let _ = targeted_tx.send(TargetedNotification {
+            session_id: None,
+            notification: notif,
+        });
     }
 }
 
@@ -124,6 +139,7 @@ pub struct McpHub {
     secret_proxy: SecretProxyMiddleware,
     events_tx: broadcast::Sender<DaemonEvent>,
     notifications_tx: broadcast::Sender<JsonRpcNotification>,
+    targeted_notifications_tx: broadcast::Sender<TargetedNotification>,
     resource_routes: Arc<StdRwLock<ResourceRouteTable>>,
     route_epoch: Arc<AtomicU64>,
     cancel_token: CancellationToken,
@@ -170,6 +186,7 @@ impl McpHub {
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (notifications_tx, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
+        let (targeted_notifications_tx, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (list_changed_tx, mut list_changed_rx) =
             broadcast::channel(LIST_CHANGED_CHANNEL_CAPACITY);
 
@@ -200,6 +217,7 @@ impl McpHub {
             let cancel = cancel_token.clone();
             let sup = Arc::clone(&supervisor);
             let notif_tx = notifications_tx.clone();
+            let targeted_tx = targeted_notifications_tx.clone();
             let routes = Arc::clone(&resource_routes);
             let epoch = Arc::clone(&route_epoch);
             handle.spawn(async move {
@@ -211,13 +229,13 @@ impl McpHub {
                                 Ok(server_id) => {
                                     sup.invalidate_cache(&server_id);
                                     clear_resource_routes(&routes, &epoch);
-                                    emit_list_changed_notifications(&notif_tx);
+                                    emit_list_changed_notifications(&notif_tx, &targeted_tx);
                                 }
                                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                     tracing::warn!(skipped, "list_changed listener lagged");
                                     sup.invalidate_all_caches();
                                     clear_resource_routes(&routes, &epoch);
-                                    emit_list_changed_notifications(&notif_tx);
+                                    emit_list_changed_notifications(&notif_tx, &targeted_tx);
                                 }
                                 Err(broadcast::error::RecvError::Closed) => break,
                             }
@@ -235,6 +253,7 @@ impl McpHub {
             secret_proxy,
             events_tx,
             notifications_tx,
+            targeted_notifications_tx,
             resource_routes,
             route_epoch,
             cancel_token,
@@ -246,9 +265,17 @@ impl McpHub {
         self.events_tx.subscribe()
     }
 
+    /// Subscribes to broadcast `list_changed` notifications only (never receives session-scoped
+    /// `notifications/progress` messages).
     #[must_use]
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<JsonRpcNotification> {
         self.notifications_tx.subscribe()
+    }
+
+    /// Subscribes to targeted notifications carrying an optional destination `session_id`.
+    #[must_use]
+    pub fn subscribe_targeted_notifications(&self) -> broadcast::Receiver<TargetedNotification> {
+        self.targeted_notifications_tx.subscribe()
     }
 
     #[must_use]
@@ -292,7 +319,7 @@ impl McpHub {
         }
 
         clear_resource_routes(&self.resource_routes, &self.route_epoch);
-        emit_list_changed_notifications(&self.notifications_tx);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
     }
 
     /// Enables or disables a configured server and notifies connected clients.
@@ -311,7 +338,7 @@ impl McpHub {
         }
 
         clear_resource_routes(&self.resource_routes, &self.route_epoch);
-        emit_list_changed_notifications(&self.notifications_tx);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
         Ok(())
     }
 
@@ -328,7 +355,7 @@ impl McpHub {
 
         self.supervisor.restart_server(server_id).await;
         clear_resource_routes(&self.resource_routes, &self.route_epoch);
-        emit_list_changed_notifications(&self.notifications_tx);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
         Ok(())
     }
 
@@ -606,9 +633,11 @@ impl McpHub {
         };
 
         let tick_counter = AtomicU64::new(0);
-        let notifications_tx = self.notifications_tx.clone();
+        let targeted_tx = self.targeted_notifications_tx.clone();
+        let target_session_id = ctx.session_id.clone();
         let on_wait_tick = || {
-            let notif_tx = notifications_tx.clone();
+            let notif_tx = targeted_tx.clone();
+            let session_id = target_session_id.clone();
             let token = progress_token.clone();
             let tick = tick_counter.fetch_add(1, Ordering::Relaxed) + 1;
             async move {
@@ -621,7 +650,10 @@ impl McpHub {
                             "message": "Waiting for Vaulty user approval"
                         })),
                     );
-                    let _ = notif_tx.send(notif);
+                    let _ = notif_tx.send(TargetedNotification {
+                        session_id: Some(session_id),
+                        notification: notif,
+                    });
                 }
             }
         };
@@ -1123,6 +1155,7 @@ mod tests {
             server_id: &str,
             config: &ServerConfig,
             cwd: Option<&Path>,
+            _roots: &[McpRoot],
             _store: &dyn SecretStore,
             _events_tx: broadcast::Sender<DaemonEvent>,
             list_changed_tx: broadcast::Sender<String>,
@@ -1367,6 +1400,7 @@ mod tests {
         );
 
         let mut notif_rx = hub.subscribe_notifications();
+        let mut targeted_rx = hub.subscribe_targeted_notifications();
         let broker = hub.approval_broker();
 
         let ctx = session(ExposureView::DefaultProfile);
@@ -1429,7 +1463,16 @@ mod tests {
         let _ = notif_rx.recv().await.unwrap();
         let _ = notif_rx.recv().await.unwrap();
 
-        // Wait-tick emits notifications/progress when _meta.progressToken is set
+        let tn1 = tokio::time::timeout(Duration::from_secs(1), targeted_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tn1.session_id, None);
+        assert_eq!(tn1.notification.method, "notifications/tools/list_changed");
+        let _ = targeted_rx.recv().await.unwrap();
+        let _ = targeted_rx.recv().await.unwrap();
+
+        // Wait-tick emits notifications/progress targeted strictly to sess-1
         let approver = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let pending = broker.pending_requests();
@@ -1455,18 +1498,29 @@ mod tests {
         assert!(call_resp.error.is_none());
         approver.await.unwrap();
 
-        let progress_notif = tokio::time::timeout(Duration::from_secs(1), notif_rx.recv())
+        // Broadcast subscribe_notifications() must NEVER receive another session's progressToken
+        assert!(
+            notif_rx.try_recv().is_err(),
+            "subscribe_notifications() must not leak notifications/progress"
+        );
+
+        let targeted_progress = tokio::time::timeout(Duration::from_secs(1), targeted_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(progress_notif.method, "notifications/progress");
-        let p = progress_notif.params.unwrap();
+        assert_eq!(targeted_progress.session_id.as_deref(), Some("sess-1"));
+        assert_ne!(targeted_progress.session_id.as_deref(), Some("sess-b"));
+        assert_eq!(
+            targeted_progress.notification.method,
+            "notifications/progress"
+        );
+        let p = targeted_progress.notification.params.unwrap();
         assert_eq!(p["progressToken"], "tok-42");
         assert!(p["progress"].as_u64().unwrap() >= 1);
         assert_eq!(p["message"], "Waiting for Vaulty user approval");
 
         // Drain any extra progress notifications emitted during the 80ms wait
-        while notif_rx.try_recv().is_ok() {}
+        while targeted_rx.try_recv().is_ok() {}
 
         // Reload config removing server stops it and emits list_changed
         hub.reload_config(Config::default()).await;
@@ -2161,5 +2215,114 @@ mod tests {
                 "expected cwd forwarded for server '{srv}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn progress_notifications_for_session_a_are_never_delivered_to_session_b() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "PAY_CARD",
+                Zeroizing::new("secret-card-isolate".to_string()),
+            )
+            .unwrap();
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+        let hub = Arc::new(McpHub::build(
+            base_config(),
+            store,
+            audit,
+            factory,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_millis(20)),
+            None,
+        ));
+
+        let mut broadcast_rx = hub.subscribe_notifications();
+        let mut targeted_rx_for_b = hub.subscribe_targeted_notifications();
+        let broker = hub.approval_broker();
+
+        let ctx_a = ClientSessionContext {
+            session_id: "sess-a".to_string(),
+            client_name: "client-a".to_string(),
+            view: ExposureView::DefaultProfile,
+            cwd: None,
+            roots: vec![],
+        };
+        let ctx_b = ClientSessionContext {
+            session_id: "sess-b".to_string(),
+            client_name: "client-b".to_string(),
+            view: ExposureView::DefaultProfile,
+            cwd: None,
+            roots: vec![],
+        };
+
+        // Session B issues a normal call without progressToken
+        let b_resp = hub
+            .handle_request(
+                &ctx_b,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({ "name": "notes__echo", "arguments": {} })),
+                },
+            )
+            .await;
+        assert!(b_resp.error.is_none());
+
+        let approver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let pending = broker.pending_requests();
+            assert_eq!(pending.len(), 1);
+            broker.resolve(&pending[0].request_id, ApprovalDecision::ApproveOnce);
+        });
+
+        // Session A issues a secret-injected call with progressToken="secret-tok-a"
+        let a_resp = hub
+            .handle_request(
+                &ctx_a,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "notes__echo",
+                        "arguments": { "val": "{{vault:PAY_CARD}}" },
+                        "_meta": { "progressToken": "secret-tok-a" }
+                    })),
+                },
+            )
+            .await;
+        assert!(a_resp.error.is_none());
+        approver.await.unwrap();
+
+        // Broadcast channel receives zero progress notifications
+        assert!(broadcast_rx.try_recv().is_err());
+
+        // Filtering targeted notifications as session B delivers zero messages for sess-a's token
+        let mut session_b_inbox = Vec::new();
+        let mut session_a_inbox = Vec::new();
+        while let Ok(tn) = targeted_rx_for_b.try_recv() {
+            match tn.session_id.as_deref() {
+                None => {
+                    session_b_inbox.push(tn.notification.clone());
+                    session_a_inbox.push(tn.notification);
+                }
+                Some("sess-b") => session_b_inbox.push(tn.notification),
+                Some("sess-a") => session_a_inbox.push(tn.notification),
+                Some(other) => panic!("unexpected target session {other}"),
+            }
+        }
+        assert!(
+            session_b_inbox.is_empty(),
+            "session B must not receive session A's progressToken, got: {session_b_inbox:?}"
+        );
+        assert!(!session_a_inbox.is_empty());
+        assert_eq!(
+            session_a_inbox[0].params.as_ref().unwrap()["progressToken"],
+            "secret-tok-a"
+        );
     }
 }

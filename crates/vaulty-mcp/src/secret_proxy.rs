@@ -302,12 +302,22 @@ impl ApprovalBroker {
         rx
     }
 
-    pub(crate) fn cancel(&self, request_id: &str) -> bool {
-        self.pending
+    pub fn cancel(&self, request_id: &str, reason: &str) -> bool {
+        let removed = self
+            .pending
             .lock()
             .ok()
             .and_then(|mut guard| guard.remove(request_id))
-            .is_some()
+            .is_some();
+        if removed {
+            if let Some(tx) = &self.event_tx {
+                let _ = tx.send(DaemonEvent::ApprovalCancelled {
+                    request_id: request_id.to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        removed
     }
 }
 
@@ -322,10 +332,10 @@ impl PendingApprovalGuard<'_> {
         self.active = false;
     }
 
-    fn cancel_now(&mut self) {
+    fn cancel_now(&mut self, reason: &str) {
         if self.active {
             self.active = false;
-            self.broker.cancel(&self.request_id);
+            self.broker.cancel(&self.request_id, reason);
         }
     }
 }
@@ -333,7 +343,7 @@ impl PendingApprovalGuard<'_> {
 impl Drop for PendingApprovalGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.broker.cancel(&self.request_id);
+            self.broker.cancel(&self.request_id, "cancelled");
         }
     }
 }
@@ -749,14 +759,14 @@ impl SecretProxyMiddleware {
                     decision
                 }
                 WaitStep::Decision(Err(_)) => {
-                    guard.cancel_now();
+                    guard.cancel_now("channel_closed");
                     self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
                     return Err(McpError::ApprovalDenied(
                         "approval request cancelled".into(),
                     ));
                 }
                 WaitStep::TimedOut => {
-                    guard.cancel_now();
+                    guard.cancel_now("timed_out");
                     self.record_audit(ctx, keys, AuditOutcome::TimedOut);
                     return Err(McpError::ApprovalDenied(format!(
                         "secret injection approval timed out after {}s",
@@ -1598,5 +1608,140 @@ mod tests {
         assert_eq!(dbg, "<ZeroizingJson>");
         assert!(!dbg.contains("super-secret-value-xyz"));
         assert!(!dbg.contains("another-secret-abc"));
+    }
+
+    #[tokio::test]
+    async fn approval_cancelled_event_is_emitted_on_timeout_and_cancellation() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new("4111-cancel-test".into()),
+            )
+            .unwrap();
+
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let approvals = Arc::new(ApprovalBroker::new().with_event_sender(events_tx));
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit)
+            .with_timeout_override(Duration::from_millis(35))
+            .with_keepalive_interval(Duration::from_millis(100));
+        let (cfg, profile) = base_config();
+        let ctx = make_ctx("playwright", "fill");
+        let args = json!({ "value": "{{vault:CARD_NUM}}" });
+
+        // 1. Timeout emits ApprovalRequested followed by ApprovalCancelled { reason: "timed_out" }
+        let timeout_err = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |_| async { Ok(json!({})) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(timeout_err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+
+        let evt1 = events_rx.recv().await.unwrap();
+        let req_id_1 = match evt1 {
+            DaemonEvent::ApprovalRequested(dto) => dto.request_id,
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        };
+        let evt2 = events_rx.recv().await.unwrap();
+        assert_eq!(
+            evt2,
+            DaemonEvent::ApprovalCancelled {
+                request_id: req_id_1,
+                reason: "timed_out".to_string(),
+            }
+        );
+
+        // 2. Explicit broker cancellation emits ApprovalCancelled { reason: "cancelled" }
+        //    and causes the waiter to fail with channel_closed (without double-emitting).
+        let mw_long = mw.with_timeout_override(Duration::from_secs(5));
+        let mw_arc = Arc::new(mw_long);
+        let mw_bg = Arc::clone(&mw_arc);
+        let cfg_bg = cfg.clone();
+        let profile_bg = profile.clone();
+        let ctx_bg = ctx.clone();
+        let args_bg = args.clone();
+        let call_handle = tokio::spawn(async move {
+            mw_bg
+                .execute_with_blind_injection(
+                    &ctx_bg,
+                    &cfg_bg,
+                    &profile_bg,
+                    &args_bg,
+                    || async {},
+                    |_| async { Ok(json!({})) },
+                )
+                .await
+        });
+
+        let evt3 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let req_id_2 = match evt3 {
+            DaemonEvent::ApprovalRequested(dto) => dto.request_id,
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        };
+
+        assert!(approvals.cancel(&req_id_2, "cancelled"));
+        // Second cancel for already-removed id returns false and emits nothing
+        assert!(!approvals.cancel(&req_id_2, "duplicate"));
+
+        let evt4 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            evt4,
+            DaemonEvent::ApprovalCancelled {
+                request_id: req_id_2,
+                reason: "cancelled".to_string(),
+            }
+        );
+        assert!(events_rx.try_recv().is_err());
+
+        let call_err = call_handle.await.unwrap().unwrap_err();
+        assert_eq!(call_err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+
+        // 3. Dropping an awaiting future while pending emits ApprovalCancelled { reason: "cancelled" }
+        {
+            let fut = mw_arc.execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |_| async { Ok(json!({})) },
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("should stay pending"),
+                _ = async {
+                    while approvals.pending_requests().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        }
+        let evt5 = events_rx.recv().await.unwrap();
+        let req_id_3 = match evt5 {
+            DaemonEvent::ApprovalRequested(dto) => dto.request_id,
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        };
+        let evt6 = events_rx.recv().await.unwrap();
+        assert_eq!(
+            evt6,
+            DaemonEvent::ApprovalCancelled {
+                request_id: req_id_3,
+                reason: "cancelled".to_string(),
+            }
+        );
     }
 }

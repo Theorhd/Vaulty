@@ -24,7 +24,10 @@ use vaulty_vault::{SecretNamespace, SecretStore};
 use zeroize::Zeroizing;
 
 use crate::dlp::DlpRedactor;
-use crate::protocol::{JsonRpcId, JsonRpcResponse, JSONRPC_VERSION, MCP_PROTOCOL_VERSION};
+use crate::error::RPC_ERR_METHOD_NOT_FOUND;
+use crate::protocol::{
+    JsonRpcError, JsonRpcId, JsonRpcResponse, McpRoot, JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
+};
 use crate::McpError;
 
 const STDIO_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -44,11 +47,13 @@ pub trait UpstreamTransport: Send + Sync + fmt::Debug {
 
 #[async_trait]
 pub trait TransportFactory: Send + Sync + fmt::Debug {
+    #[allow(clippy::too_many_arguments)]
     async fn connect(
         &self,
         server_id: &str,
         config: &ServerConfig,
         cwd: Option<&Path>,
+        roots: &[McpRoot],
         store: &dyn SecretStore,
         events_tx: broadcast::Sender<DaemonEvent>,
         list_changed_tx: broadcast::Sender<String>,
@@ -237,12 +242,27 @@ enum ParsedFrame {
         id: i64,
         result: Result<Value, McpError>,
     },
+    Request {
+        id: JsonRpcId,
+        method: String,
+    },
     ListChangedNotification,
     Ignored,
 }
 
 fn parse_jsonrpc_frame(raw: &str) -> Result<ParsedFrame, serde_json::Error> {
     let val: Value = serde_json::from_str(raw)?;
+
+    if let (Some(id_val), Some(method)) = (val.get("id"), val.get("method").and_then(Value::as_str))
+    {
+        if let Ok(id) = serde_json::from_value::<JsonRpcId>(id_val.clone()) {
+            return Ok(ParsedFrame::Request {
+                id,
+                method: method.to_string(),
+            });
+        }
+        return Ok(ParsedFrame::Ignored);
+    }
 
     if val.get("id").is_some() && val.get("method").is_none() {
         let resp: JsonRpcResponse = serde_json::from_value(val)?;
@@ -286,7 +306,7 @@ fn dispatch_jsonrpc_frame(
         Ok(ParsedFrame::ListChangedNotification) => {
             let _ = list_changed_tx.send(server_id.to_string());
         }
-        Ok(ParsedFrame::Ignored) => {}
+        Ok(ParsedFrame::Request { .. } | ParsedFrame::Ignored) => {}
         Err(err) => {
             tracing::debug!(
                 server = %server_id,
@@ -296,6 +316,56 @@ fn dispatch_jsonrpc_frame(
             );
         }
     }
+}
+
+fn build_upstream_request_reply(
+    id: JsonRpcId,
+    method: &str,
+    roots: &[McpRoot],
+) -> Result<Zeroizing<Vec<u8>>, McpError> {
+    let response = if method == "roots/list" {
+        JsonRpcResponse::ok(id, serde_json::json!({ "roots": roots }))
+    } else {
+        JsonRpcResponse::err(
+            Some(id),
+            JsonRpcError {
+                code: RPC_ERR_METHOD_NOT_FOUND,
+                message: format!("method not found: {method}"),
+                data: None,
+            },
+        )
+    };
+    serde_json::to_vec(&response)
+        .map(Zeroizing::new)
+        .map_err(|e| McpError::Protocol(format!("failed to serialize JSON-RPC response: {e}")))
+}
+
+async fn write_stdin_bytes(
+    stdin: &AsyncMutex<Option<ChildStdin>>,
+    server_id: &str,
+    mut payload: Zeroizing<Vec<u8>>,
+) -> Result<(), McpError> {
+    payload.push(b'\n');
+    let mut stdin_guard = stdin.lock().await;
+    let write_res = match stdin_guard.as_mut() {
+        Some(stdin) => {
+            let res = stdin.write_all(&payload).await;
+            if res.is_ok() {
+                stdin.flush().await
+            } else {
+                res
+            }
+        }
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "stdin closed",
+        )),
+    };
+    drop(payload);
+    write_res.map_err(|err| McpError::UpstreamUnavailable {
+        server: server_id.to_string(),
+        message: format!("failed to write to upstream stdin: {err}"),
+    })
 }
 
 fn now_unix_secs() -> u64 {
@@ -495,10 +565,12 @@ impl fmt::Debug for StdioTransport {
 }
 
 impl StdioTransport {
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         server_id: &str,
         config: &ServerConfig,
         cwd: Option<&Path>,
+        roots: &[McpRoot],
         store: &dyn SecretStore,
         events_tx: broadcast::Sender<DaemonEvent>,
         list_changed_tx: broadcast::Sender<String>,
@@ -572,11 +644,15 @@ impl StdioTransport {
 
         let alive = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+        let stdin_arc = Arc::new(AsyncMutex::new(Some(stdin)));
+        let roots_arc = Arc::new(roots.to_vec());
 
         let stdout_task = {
             let server_id = server_id.to_string();
             let pending = Arc::clone(&pending);
             let alive = Arc::clone(&alive);
+            let stdin_reply = Arc::clone(&stdin_arc);
+            let roots_reply = Arc::clone(&roots_arc);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 let reason = loop {
@@ -585,7 +661,53 @@ impl StdioTransport {
                             if line.trim().is_empty() {
                                 continue;
                             }
-                            dispatch_jsonrpc_frame(&server_id, &line, &pending, &list_changed_tx);
+                            match parse_jsonrpc_frame(&line) {
+                                Ok(ParsedFrame::Response { id, result }) => {
+                                    let sender = lock_unpoisoned(&pending).remove(&id);
+                                    if let Some(tx) = sender {
+                                        let _ = tx.send(result);
+                                    }
+                                }
+                                Ok(ParsedFrame::ListChangedNotification) => {
+                                    let _ = list_changed_tx.send(server_id.clone());
+                                }
+                                Ok(ParsedFrame::Request { id, method }) => {
+                                    match build_upstream_request_reply(id, &method, &roots_reply) {
+                                        Ok(payload) => {
+                                            let stdin_tx = Arc::clone(&stdin_reply);
+                                            let srv = server_id.clone();
+                                            tokio::spawn(async move {
+                                                if let Err(err) =
+                                                    write_stdin_bytes(&stdin_tx, &srv, payload)
+                                                        .await
+                                                {
+                                                    tracing::debug!(
+                                                        server = %srv,
+                                                        error = %err,
+                                                        "failed replying to upstream request"
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                server = %server_id,
+                                                error = %err,
+                                                "failed building reply to upstream request"
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(ParsedFrame::Ignored) => {}
+                                Err(err) => {
+                                    tracing::debug!(
+                                        server = %server_id,
+                                        error = %err,
+                                        bytes = line.len(),
+                                        "ignoring non-JSON-RPC line from upstream"
+                                    );
+                                }
+                            }
                         }
                         Ok(None) => break "upstream stdout reached EOF".to_string(),
                         Err(err) => break format!("upstream stdout read error: {err}"),
@@ -632,7 +754,7 @@ impl StdioTransport {
 
         Ok(Self {
             server_id: server_id.to_string(),
-            stdin: Arc::new(AsyncMutex::new(Some(stdin))),
+            stdin: stdin_arc,
             child: Arc::new(AsyncMutex::new(Some(child))),
             pending,
             alive,
@@ -641,28 +763,8 @@ impl StdioTransport {
         })
     }
 
-    async fn write_stdin_line(&self, mut payload: Zeroizing<Vec<u8>>) -> Result<(), McpError> {
-        payload.push(b'\n');
-        let mut stdin_guard = self.stdin.lock().await;
-        let write_res = match stdin_guard.as_mut() {
-            Some(stdin) => {
-                let res = stdin.write_all(&payload).await;
-                if res.is_ok() {
-                    stdin.flush().await
-                } else {
-                    res
-                }
-            }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "stdin closed",
-            )),
-        };
-        drop(payload);
-        write_res.map_err(|err| McpError::UpstreamUnavailable {
-            server: self.server_id.clone(),
-            message: format!("failed to write to upstream stdin: {err}"),
-        })
+    async fn write_stdin_line(&self, payload: Zeroizing<Vec<u8>>) -> Result<(), McpError> {
+        write_stdin_bytes(&self.stdin, &self.server_id, payload).await
     }
 }
 
@@ -769,6 +871,7 @@ impl StreamableHttpTransport {
     pub fn connect(
         server_id: &str,
         config: &ServerConfig,
+        _roots: &[McpRoot],
         store: &dyn SecretStore,
         list_changed_tx: broadcast::Sender<String>,
     ) -> Result<Self, McpError> {
@@ -1003,6 +1106,7 @@ impl LegacySseTransport {
     pub async fn connect(
         server_id: &str,
         config: &ServerConfig,
+        _roots: &[McpRoot],
         store: &dyn SecretStore,
         list_changed_tx: broadcast::Sender<String>,
     ) -> Result<Self, McpError> {
@@ -1318,23 +1422,34 @@ impl TransportFactory for DefaultTransportFactory {
         server_id: &str,
         config: &ServerConfig,
         cwd: Option<&Path>,
+        roots: &[McpRoot],
         store: &dyn SecretStore,
         events_tx: broadcast::Sender<DaemonEvent>,
         list_changed_tx: broadcast::Sender<String>,
     ) -> Result<Arc<dyn UpstreamTransport>, McpError> {
         match config.transport {
             TransportKind::Stdio => Ok(Arc::new(
-                StdioTransport::connect(server_id, config, cwd, store, events_tx, list_changed_tx)
-                    .await?,
+                StdioTransport::connect(
+                    server_id,
+                    config,
+                    cwd,
+                    roots,
+                    store,
+                    events_tx,
+                    list_changed_tx,
+                )
+                .await?,
             )),
             TransportKind::Http => Ok(Arc::new(StreamableHttpTransport::connect(
                 server_id,
                 config,
+                roots,
                 store,
                 list_changed_tx,
             )?)),
             TransportKind::Sse => Ok(Arc::new(
-                LegacySseTransport::connect(server_id, config, store, list_changed_tx).await?,
+                LegacySseTransport::connect(server_id, config, roots, store, list_changed_tx)
+                    .await?,
             )),
         }
     }
@@ -1577,7 +1692,15 @@ mod tests {
 
         let factory = DefaultTransportFactory::new();
         let transport = factory
-            .connect("http_srv", &cfg, None, &store, events_tx, list_changed_tx)
+            .connect(
+                "http_srv",
+                &cfg,
+                None,
+                &[],
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
             .await
             .unwrap();
         assert!(transport.is_alive());
@@ -1672,7 +1795,15 @@ mod tests {
 
         let factory = DefaultTransportFactory::new();
         let transport = factory
-            .connect("sse_srv", &cfg, None, &store, events_tx, list_changed_tx)
+            .connect(
+                "sse_srv",
+                &cfg,
+                None,
+                &[],
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
             .await
             .unwrap();
         assert!(transport.is_alive());
@@ -1724,7 +1855,15 @@ mod tests {
 
         let factory = DefaultTransportFactory::new();
         let transport = factory
-            .connect("stdio_srv", &cfg, None, &store, events_tx, list_changed_tx)
+            .connect(
+                "stdio_srv",
+                &cfg,
+                None,
+                &[],
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
             .await
             .unwrap();
         assert!(transport.is_alive());
@@ -1914,7 +2053,8 @@ mod tests {
 
         let (list_changed_tx, _) = broadcast::channel(4);
         let transport =
-            StreamableHttpTransport::connect("redir_http", &cfg, &store, list_changed_tx).unwrap();
+            StreamableHttpTransport::connect("redir_http", &cfg, &[], &store, list_changed_tx)
+                .unwrap();
 
         let err = transport
             .request("tools/list", Some(&json!({})))
@@ -1970,10 +2110,17 @@ mod tests {
         let (events_tx, mut events_rx) = broadcast::channel(16);
         let (list_changed_tx, _) = broadcast::channel(4);
 
-        let transport =
-            StdioTransport::connect("stdio_dlp", &cfg, None, &store, events_tx, list_changed_tx)
-                .await
-                .unwrap();
+        let transport = StdioTransport::connect(
+            "stdio_dlp",
+            &cfg,
+            None,
+            &[],
+            &store,
+            events_tx,
+            list_changed_tx,
+        )
+        .await
+        .unwrap();
 
         let log_evt = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
             .await
@@ -2019,5 +2166,78 @@ mod tests {
         assert!(validate_redirect(&https_origin, &other_host, 1).is_err());
         assert!(validate_redirect(&https_origin, &other_port, 1).is_err());
         assert!(validate_redirect(&https_origin, &file_url, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn stdio_transport_responds_to_upstream_roots_list_and_unknown_requests() {
+        let store = InMemorySecretStore::unlocked();
+        let mut cfg = test_server_config(TransportKind::Stdio);
+        if cfg!(target_os = "windows") {
+            cfg.command = Some("cmd".into());
+            cfg.args = vec![
+                "/C".into(),
+                "set /p init_req= & echo {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"} & set /p r1= & echo {\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"} & set /p r2= & echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":%r1%,\"unknown_reply\":%r2%}}".into(),
+            ];
+        } else {
+            cfg.command = Some("/bin/sh".into());
+            cfg.args = vec![
+                "-c".into(),
+                "IFS= read -r init_req || exit 1; printf '{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"}\\n'; IFS= read -r r1 || exit 1; printf '{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"}\\n'; IFS= read -r r2 || exit 1; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":%s,\"unknown_reply\":%s}}\\n' \"$r1\" \"$r2\"".into(),
+            ];
+        }
+
+        let roots = vec![
+            McpRoot {
+                uri: "file:///workspace/alpha".to_string(),
+                name: Some("alpha".to_string()),
+            },
+            McpRoot {
+                uri: "file:///workspace/beta".to_string(),
+                name: None,
+            },
+        ];
+
+        let (events_tx, _) = broadcast::channel(8);
+        let (list_changed_tx, _) = broadcast::channel(8);
+        let factory = DefaultTransportFactory::new();
+        let transport = factory
+            .connect(
+                "roots_srv",
+                &cfg,
+                None,
+                &roots,
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
+            .await
+            .unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            transport.request("initialize", Some(&json!({}))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(res["roots_reply"]["jsonrpc"], "2.0");
+        assert_eq!(res["roots_reply"]["id"], 7);
+        assert_eq!(
+            res["roots_reply"]["result"]["roots"],
+            json!([
+                { "uri": "file:///workspace/alpha", "name": "alpha" },
+                { "uri": "file:///workspace/beta" }
+            ])
+        );
+
+        assert_eq!(res["unknown_reply"]["jsonrpc"], "2.0");
+        assert_eq!(res["unknown_reply"]["id"], 8);
+        assert_eq!(
+            res["unknown_reply"]["error"]["code"],
+            RPC_ERR_METHOD_NOT_FOUND
+        );
+
+        transport.shutdown().await;
     }
 }

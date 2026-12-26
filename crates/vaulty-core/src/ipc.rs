@@ -69,6 +69,9 @@ pub enum IpcRequest {
         decision: ApprovalDecision,
     },
     ListSecrets,
+    GetAuditLog {
+        limit: usize,
+    },
     LockVault,
     UnlockVault {
         passphrase: Option<RedactedString>,
@@ -170,6 +173,10 @@ pub enum DaemonEvent {
     ApprovalResolved {
         request_id: String,
         decision: ApprovalDecision,
+    },
+    ApprovalCancelled {
+        request_id: String,
+        reason: String,
     },
     TunnelStateChanged(TunnelStatusSnapshot),
     Log(LogEntryDto),
@@ -353,5 +360,28 @@ mod tests {
             serde_json::from_str::<DaemonEvent>(&log_json).unwrap(),
             log_evt
         );
+    }
+
+    #[test]
+    fn approval_cancelled_and_get_audit_log_roundtrip() {
+        let req = IpcRequest::GetAuditLog { limit: 50 };
+        let req_line = serde_json::to_string(&req).unwrap();
+        assert!(!req_line.contains('\n'));
+        assert_eq!(req_line, r#"{"type":"get_audit_log","limit":50}"#);
+        let decoded_req: IpcRequest = serde_json::from_str(&req_line).unwrap();
+        assert_eq!(req, decoded_req);
+
+        let evt = DaemonEvent::ApprovalCancelled {
+            request_id: "apr-1".into(),
+            reason: "timed_out".into(),
+        };
+        let evt_line = serde_json::to_string(&evt).unwrap();
+        assert!(!evt_line.contains('\n'));
+        assert_eq!(
+            evt_line,
+            r#"{"event":"approval_cancelled","request_id":"apr-1","reason":"timed_out"}"#
+        );
+        let decoded_evt: DaemonEvent = serde_json::from_str(&evt_line).unwrap();
+        assert_eq!(evt, decoded_evt);
     }
 }
