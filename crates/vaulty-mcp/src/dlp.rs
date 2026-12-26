@@ -3,10 +3,8 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    Engine as _,
-};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -35,13 +33,13 @@ impl DlpRedactor {
         let mut replacements: Vec<String> = Vec::new();
 
         for (key, raw) in secrets {
-            if raw.len() < 2 {
+            if raw.chars().count() < 2 {
                 continue;
             }
 
             let replacement = format!("[REDACTED:{key}]");
 
-            // Raw form (minimum length 2)
+            // Raw form (minimum length 2 Unicode scalar values)
             push_variant(
                 raw.clone(),
                 2,
@@ -52,11 +50,12 @@ impl DlpRedactor {
             );
 
             // Compact form without whitespace, dashes, or underscores
-            let compact = Zeroizing::new(
-                raw.chars()
-                    .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_'))
-                    .collect::<String>(),
-            );
+            let mut compact = Zeroizing::new(String::with_capacity(raw.len()));
+            for ch in raw.chars() {
+                if !ch.is_whitespace() && !matches!(ch, '-' | '_') {
+                    compact.push(ch);
+                }
+            }
             push_variant(
                 compact.clone(),
                 3,
@@ -67,8 +66,10 @@ impl DlpRedactor {
             );
 
             // URL-encoded (NON_ALPHANUMERIC) uppercase and lowercase hex escapes, plus '+' space variants
-            let pct_upper =
-                Zeroizing::new(utf8_percent_encode(raw.as_str(), NON_ALPHANUMERIC).to_string());
+            let mut pct_upper = Zeroizing::new(String::with_capacity(raw.len().saturating_mul(3)));
+            for fragment in utf8_percent_encode(raw.as_str(), NON_ALPHANUMERIC) {
+                pct_upper.push_str(fragment);
+            }
             push_variant(
                 pct_upper.clone(),
                 3,
@@ -88,7 +89,7 @@ impl DlpRedactor {
                 &mut replacements,
             );
 
-            let pct_upper_plus = Zeroizing::new(pct_upper.replace("%20", "+"));
+            let pct_upper_plus = replace_into_zeroizing(&pct_upper, "%20", "+");
             push_variant(
                 pct_upper_plus,
                 3,
@@ -98,7 +99,7 @@ impl DlpRedactor {
                 &mut replacements,
             );
 
-            let pct_lower_plus = Zeroizing::new(pct_lower.replace("%20", "+"));
+            let pct_lower_plus = replace_into_zeroizing(&pct_lower, "%20", "+");
             push_variant(
                 pct_lower_plus,
                 3,
@@ -109,7 +110,7 @@ impl DlpRedactor {
             );
 
             if raw.contains(' ') {
-                let raw_plus = Zeroizing::new(raw.replace(' ', "+"));
+                let raw_plus = replace_into_zeroizing(raw, " ", "+");
                 push_variant(
                     raw_plus,
                     3,
@@ -121,7 +122,7 @@ impl DlpRedactor {
             }
 
             // Base64 STANDARD & URL_SAFE_NO_PAD for raw
-            let b64_raw_std = Zeroizing::new(STANDARD.encode(raw.as_bytes()));
+            let b64_raw_std = encode_base64_into_zeroizing(&STANDARD, raw.as_bytes(), true);
             push_variant(
                 b64_raw_std,
                 3,
@@ -131,7 +132,7 @@ impl DlpRedactor {
                 &mut replacements,
             );
 
-            let b64_raw_url = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw.as_bytes()));
+            let b64_raw_url = encode_base64_into_zeroizing(&URL_SAFE_NO_PAD, raw.as_bytes(), false);
             push_variant(
                 b64_raw_url,
                 3,
@@ -142,8 +143,9 @@ impl DlpRedactor {
             );
 
             // Base64 STANDARD & URL_SAFE_NO_PAD for compact (when compact has meaningful length)
-            if compact.len() >= 2 {
-                let b64_compact_std = Zeroizing::new(STANDARD.encode(compact.as_bytes()));
+            if compact.chars().count() >= 2 {
+                let b64_compact_std =
+                    encode_base64_into_zeroizing(&STANDARD, compact.as_bytes(), true);
                 push_variant(
                     b64_compact_std,
                     3,
@@ -153,7 +155,8 @@ impl DlpRedactor {
                     &mut replacements,
                 );
 
-                let b64_compact_url = Zeroizing::new(URL_SAFE_NO_PAD.encode(compact.as_bytes()));
+                let b64_compact_url =
+                    encode_base64_into_zeroizing(&URL_SAFE_NO_PAD, compact.as_bytes(), false);
                 push_variant(
                     b64_compact_url,
                     3,
@@ -258,16 +261,46 @@ impl Hash for ZeroizingPattern {
 
 fn push_variant(
     variant: Zeroizing<String>,
-    min_len: usize,
+    min_chars: usize,
     replacement: &str,
     seen: &mut HashSet<ZeroizingPattern>,
     patterns: &mut Vec<Zeroizing<String>>,
     replacements: &mut Vec<String>,
 ) {
-    if variant.len() >= min_len && seen.insert(ZeroizingPattern(variant.clone())) {
+    if variant.chars().count() >= min_chars && seen.insert(ZeroizingPattern(variant.clone())) {
         patterns.push(variant);
         replacements.push(replacement.to_string());
     }
+}
+
+fn replace_into_zeroizing(src: &str, needle: &str, replacement: &str) -> Zeroizing<String> {
+    if needle.is_empty() {
+        let mut out = Zeroizing::new(String::with_capacity(src.len()));
+        out.push_str(src);
+        return out;
+    }
+    let count = src.matches(needle).count();
+    let extra = count.saturating_mul(replacement.len().saturating_sub(needle.len()));
+    let mut out = Zeroizing::new(String::with_capacity(src.len().saturating_add(extra)));
+    let mut rest = src;
+    while let Some(idx) = rest.find(needle) {
+        out.push_str(&rest[..idx]);
+        out.push_str(replacement);
+        rest = &rest[idx + needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn encode_base64_into_zeroizing<E: Engine>(
+    engine: &E,
+    bytes: &[u8],
+    padded: bool,
+) -> Zeroizing<String> {
+    let cap = base64::encoded_len(bytes.len(), padded).unwrap_or(0);
+    let mut out = Zeroizing::new(String::with_capacity(cap));
+    engine.encode_string(bytes, &mut out);
+    out
 }
 
 fn lowercase_percent_escapes(encoded: &str) -> Zeroizing<String> {
@@ -451,6 +484,29 @@ mod tests {
         assert_eq!(
             short_redactor.redact_str("a b and ab"),
             "[REDACTED:SPACE_THREE] and ab"
+        );
+    }
+
+    #[test]
+    fn ignores_single_multibyte_characters() {
+        let redactor = DlpRedactor::from_secrets(&[
+            ("ACUTE_E".to_string(), Zeroizing::new("é".to_string())),
+            ("EURO".to_string(), Zeroizing::new("€".to_string())),
+            ("EURO_DASH".to_string(), Zeroizing::new("€-".to_string())),
+        ]);
+
+        // Single multi-byte scalar values ("é" = 2 UTF-8 bytes, "€" = 3 UTF-8 bytes) must NOT
+        // pass the 2-char raw guard, nor should their derived forms be added.
+        let euro_pct = utf8_percent_encode("€", NON_ALPHANUMERIC).to_string();
+        let euro_b64 = STANDARD.encode("€".as_bytes());
+        let sample = format!("café costs 10€ ({euro_pct} / {euro_b64})");
+        assert_eq!(redactor.redact_str(&sample), sample);
+
+        // "€-" has 2 scalar values (raw >= 2), while its compact form "€" has only 1 scalar value
+        // (< 3 chars, and < 2 chars for compact base64) so "€-" is redacted but "€" is not.
+        assert_eq!(
+            redactor.redact_str("price €- and €"),
+            "price [REDACTED:EURO_DASH] and €"
         );
     }
 
