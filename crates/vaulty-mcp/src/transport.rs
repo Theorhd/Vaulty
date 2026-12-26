@@ -19,8 +19,8 @@ use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
 use vaulty_core::config::{ServerConfig, TransportKind};
 use vaulty_core::ipc::{DaemonEvent, LogEntryDto};
-use vaulty_vault::resolver::resolve_infra_map;
-use vaulty_vault::SecretStore;
+use vaulty_vault::resolver::{collect_infra_references, resolve_infra_map};
+use vaulty_vault::{SecretNamespace, SecretStore};
 use zeroize::Zeroizing;
 
 use crate::dlp::DlpRedactor;
@@ -30,6 +30,7 @@ use crate::McpError;
 const STDIO_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 5;
 
 type PendingMap = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value, McpError>>>>>;
 
@@ -340,9 +341,48 @@ fn parse_server_url(server_id: &str, config: &ServerConfig) -> Result<reqwest::U
     })
 }
 
+fn validate_redirect(
+    origin_url: &reqwest::Url,
+    next_url: &reqwest::Url,
+    previous_hops: usize,
+) -> Result<(), &'static str> {
+    if previous_hops > MAX_SAME_ORIGIN_REDIRECTS {
+        return Err("too many redirects");
+    }
+    if !matches!(next_url.scheme(), "http" | "https") {
+        return Err("redirect to unsupported URL scheme blocked");
+    }
+    if origin_url.scheme() == "https" && next_url.scheme() == "http" {
+        return Err("HTTPS to HTTP redirect downgrade blocked");
+    }
+    if next_url.origin() != origin_url.origin() {
+        return Err("cross-origin redirect blocked");
+    }
+    Ok(())
+}
+
+fn build_http_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let next = attempt.url();
+        let previous = attempt.previous();
+        let result = match previous.first() {
+            Some(origin) => validate_redirect(origin, next, previous.len()),
+            None if !matches!(next.scheme(), "http" | "https") => {
+                Err("redirect to unsupported URL scheme blocked")
+            }
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
 fn build_http_client(server_id: &str) -> Result<reqwest::Client, McpError> {
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .redirect(build_http_redirect_policy())
         .build()
         .map_err(|e| {
             McpError::Transport(format!(
@@ -473,10 +513,16 @@ impl StdioTransport {
             })?;
 
         let resolved_env = resolve_infra_map(store, &config.env)?;
-        let secret_pairs: Vec<(String, Zeroizing<String>)> = resolved_env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut seen_keys = HashSet::new();
+        let mut secret_pairs: Vec<(String, Zeroizing<String>)> = Vec::new();
+        for raw_val in config.env.values() {
+            for key in collect_infra_references(raw_val)? {
+                if seen_keys.insert(key.clone()) {
+                    let value = store.get(SecretNamespace::Infra, &key)?;
+                    secret_pairs.push((key, value));
+                }
+            }
+        }
         let redactor = Arc::new(DlpRedactor::from_secrets(&secret_pairs));
         drop(secret_pairs);
 
@@ -1164,9 +1210,22 @@ fn resolve_endpoint_url(
     if trimmed.is_empty() {
         return Err(McpError::Protocol("empty SSE endpoint event data".into()));
     }
-    base_url
+    let resolved = base_url
         .join(trimmed)
-        .map_err(|e| McpError::Protocol(format!("invalid SSE endpoint '{trimmed}': {e}")))
+        .map_err(|e| McpError::Protocol(format!("invalid SSE endpoint '{trimmed}': {e}")))?;
+    if !matches!(resolved.scheme(), "http" | "https") {
+        return Err(McpError::Protocol(format!(
+            "rejected SSE endpoint with unsupported scheme '{}'",
+            resolved.scheme()
+        )));
+    }
+    if resolved.origin() != base_url.origin() {
+        return Err(McpError::Protocol(format!(
+            "rejected cross-origin SSE endpoint '{}'",
+            resolved.origin().ascii_serialization()
+        )));
+    }
+    Ok(resolved)
 }
 
 fn handle_legacy_sse_event(
@@ -1692,7 +1751,7 @@ mod tests {
                 assert_eq!(entry.level, "stderr");
                 assert_eq!(entry.source, "stdio_srv");
                 assert!(!entry.message.contains(raw_secret));
-                assert!(entry.message.contains("[REDACTED:API_TOKEN]"));
+                assert!(entry.message.contains("[REDACTED:api_token]"));
             }
             other => panic!("expected DaemonEvent::Log, got {other:?}"),
         }
@@ -1739,5 +1798,226 @@ mod tests {
 
         let _ = done_tx.send(());
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn resolve_endpoint_url_rejects_cross_origin_and_non_http_schemes() {
+        let base = reqwest::Url::parse("http://127.0.0.1:4000/sse").unwrap();
+
+        let relative = resolve_endpoint_url(&base, "/messages?sessionId=1").unwrap();
+        assert_eq!(
+            relative.as_str(),
+            "http://127.0.0.1:4000/messages?sessionId=1"
+        );
+
+        let same_origin = resolve_endpoint_url(&base, "http://127.0.0.1:4000/messages").unwrap();
+        assert_eq!(same_origin.as_str(), "http://127.0.0.1:4000/messages");
+
+        for rejected in [
+            "http://evil.example/msg",
+            "http://127.0.0.1:4001/msg",
+            "https://127.0.0.1:4000/msg",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            let err = resolve_endpoint_url(&base, rejected).unwrap_err();
+            assert!(
+                matches!(err, McpError::Protocol(_)),
+                "expected Protocol error for '{rejected}', got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_transport_rejects_cross_origin_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sse_stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sse_stream).await;
+            sse_stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\nevent: endpoint\ndata: http://evil.example/msg\n\n",
+                )
+                .await
+                .unwrap();
+            sse_stream.flush().await.unwrap();
+        });
+
+        let store = InMemorySecretStore::unlocked();
+        let mut cfg = test_server_config(TransportKind::Sse);
+        cfg.url = Some(format!("http://{addr}/sse"));
+        let (list_changed_tx, _) = broadcast::channel(4);
+
+        let err = LegacySseTransport::connect_with_timeout(
+            "cross_origin_sse",
+            &cfg,
+            &store,
+            list_changed_tx,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, McpError::Protocol(_)),
+            "expected Protocol error for cross-origin endpoint, got {err:?}"
+        );
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_transport_blocks_cross_origin_redirect() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let b_contacted = Arc::new(AtomicBool::new(false));
+        let b_contacted_task = Arc::clone(&b_contacted);
+        let target_task = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(300), listener_b.accept())
+                .await
+                .is_ok()
+            {
+                b_contacted_task.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let redirect_task = tokio::spawn(async move {
+            let (mut s, _) = listener_a.accept().await.unwrap();
+            let _ = read_http_request(&mut s).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+        });
+
+        let store = InMemorySecretStore::unlocked();
+        store
+            .set(
+                SecretNamespace::Infra,
+                "http_tok",
+                Zeroizing::new("secret-never-forward".into()),
+            )
+            .unwrap();
+
+        let mut cfg = test_server_config(TransportKind::Http);
+        cfg.url = Some(format!("http://{addr_a}/mcp"));
+        cfg.headers.insert(
+            "Authorization".into(),
+            "Bearer secret://infra/http_tok".into(),
+        );
+
+        let (list_changed_tx, _) = broadcast::channel(4);
+        let transport =
+            StreamableHttpTransport::connect("redir_http", &cfg, &store, list_changed_tx).unwrap();
+
+        let err = transport
+            .request("tools/list", Some(&json!({})))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, McpError::Transport(_)),
+            "expected Transport error when cross-origin redirect is blocked, got {err:?}"
+        );
+
+        redirect_task.await.unwrap();
+        target_task.await.unwrap();
+        assert!(
+            !b_contacted.load(Ordering::SeqCst),
+            "cross-origin redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_transport_redacts_embedded_infra_secret_without_corrupting_plain_env() {
+        let store = InMemorySecretStore::unlocked();
+        let db_pass = "pg-s3cr3t-pass";
+        store
+            .set(
+                SecretNamespace::Infra,
+                "db_pass",
+                Zeroizing::new(db_pass.into()),
+            )
+            .unwrap();
+
+        let mut cfg = test_server_config(TransportKind::Stdio);
+        if cfg!(target_os = "windows") {
+            cfg.command = Some("cmd".into());
+            cfg.args = vec![
+                "/C".into(),
+                format!("echo port=%PORT% leaked={db_pass} 1>&2 & set /p line1= & exit /b 0"),
+            ];
+        } else {
+            cfg.command = Some("/bin/sh".into());
+            cfg.args = vec![
+                "-c".into(),
+                format!(
+                    "printf 'port=%s leaked={db_pass}\\n' \"$PORT\" >&2; IFS= read -r l1 || exit 0"
+                ),
+            ];
+        }
+        cfg.env.insert("PORT".into(), "80".into());
+        cfg.env.insert(
+            "DATABASE_URL".into(),
+            "postgres://u:secret://infra/db_pass@host/db".into(),
+        );
+
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let (list_changed_tx, _) = broadcast::channel(4);
+
+        let transport =
+            StdioTransport::connect("stdio_dlp", &cfg, None, &store, events_tx, list_changed_tx)
+                .await
+                .unwrap();
+
+        let log_evt = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match log_evt {
+            DaemonEvent::Log(entry) => {
+                assert!(
+                    entry.message.contains("port=80"),
+                    "plain env var PORT=80 must stay literal, got: {}",
+                    entry.message
+                );
+                assert!(
+                    !entry.message.contains(db_pass),
+                    "embedded infra secret must be redacted, got: {}",
+                    entry.message
+                );
+                assert!(
+                    entry.message.contains("[REDACTED:db_pass]"),
+                    "expected [REDACTED:db_pass], got: {}",
+                    entry.message
+                );
+            }
+            other => panic!("expected DaemonEvent::Log, got {other:?}"),
+        }
+
+        transport.shutdown().await;
+    }
+
+    #[test]
+    fn validate_redirect_blocks_downgrades_cross_origin_and_excess_hops() {
+        let https_origin = reqwest::Url::parse("https://api.example.com/mcp").unwrap();
+        let same_origin = reqwest::Url::parse("https://api.example.com/v2/mcp").unwrap();
+        let downgrade = reqwest::Url::parse("http://api.example.com/mcp").unwrap();
+        let other_host = reqwest::Url::parse("https://evil.example.com/mcp").unwrap();
+        let other_port = reqwest::Url::parse("https://api.example.com:8443/mcp").unwrap();
+        let file_url = reqwest::Url::parse("file:///etc/passwd").unwrap();
+
+        assert!(validate_redirect(&https_origin, &same_origin, 1).is_ok());
+        assert!(validate_redirect(&https_origin, &same_origin, 5).is_ok());
+        assert!(validate_redirect(&https_origin, &same_origin, 6).is_err());
+        assert!(validate_redirect(&https_origin, &downgrade, 1).is_err());
+        assert!(validate_redirect(&https_origin, &other_host, 1).is_err());
+        assert!(validate_redirect(&https_origin, &other_port, 1).is_err());
+        assert!(validate_redirect(&https_origin, &file_url, 1).is_err());
     }
 }

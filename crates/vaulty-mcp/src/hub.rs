@@ -436,7 +436,7 @@ impl McpHub {
         &self,
         cfg: &Config,
         view: &ResolvedView,
-        session_id: &str,
+        ctx: &ClientSessionContext,
     ) -> Vec<(String, ServerCapabilitiesCache)> {
         let mut set: JoinSet<(usize, String, Result<ServerCapabilitiesCache, McpError>)> =
             JoinSet::new();
@@ -451,9 +451,13 @@ impl McpHub {
             let sup = Arc::clone(&self.supervisor);
             let cfg_clone = cfg.clone();
             let srv = server_id.clone();
-            let sid = session_id.to_string();
+            let sid = ctx.session_id.clone();
+            let cwd = ctx.cwd.clone();
+            let roots = ctx.roots.clone();
             set.spawn(async move {
-                let res = sup.list_capabilities(&cfg_clone, &srv, &sid).await;
+                let res = sup
+                    .list_capabilities_fast_fail(&cfg_clone, &srv, &sid, cwd.as_deref(), &roots)
+                    .await;
                 (idx, srv, res)
             });
         }
@@ -483,9 +487,7 @@ impl McpHub {
     async fn handle_tools_list(&self, ctx: &ClientSessionContext) -> Result<Value, McpError> {
         let cfg = read_unpoisoned(&self.config).clone();
         let view = self.resolve_view(&cfg, &ctx.view)?;
-        let caps_by_server = self
-            .fetch_capabilities_for_view(&cfg, &view, &ctx.session_id)
-            .await;
+        let caps_by_server = self.fetch_capabilities_for_view(&cfg, &view, ctx).await;
 
         let mut tools: Vec<ToolDefinition> = Vec::new();
         for (server_id, caps) in caps_by_server {
@@ -627,6 +629,8 @@ impl McpHub {
         let cfg_for_invoke = &cfg;
         let supervisor = &self.supervisor;
         let session_id = &ctx.session_id;
+        let cwd = ctx.cwd.as_deref();
+        let roots = &ctx.roots;
         self.secret_proxy
             .execute_with_blind_injection(
                 &tool_ctx,
@@ -636,12 +640,14 @@ impl McpHub {
                 on_wait_tick,
                 |injected: ZeroizingJson| async move {
                     supervisor
-                        .call_tool(
+                        .call_tool_with_context(
                             cfg_for_invoke,
                             &server_id,
                             session_id,
                             &upstream_tool,
                             injected.as_value(),
+                            cwd,
+                            roots,
                         )
                         .await
                 },
@@ -716,13 +722,10 @@ impl McpHub {
         &self,
         cfg: &Config,
         view: &ResolvedView,
-        exposure_view: &ExposureView,
-        session_id: &str,
+        ctx: &ClientSessionContext,
     ) -> (Vec<ResourceDefinition>, ViewResourceRoutes) {
         let epoch = self.route_epoch.load(Ordering::SeqCst);
-        let caps_by_server = self
-            .fetch_capabilities_for_view(cfg, view, session_id)
-            .await;
+        let caps_by_server = self.fetch_capabilities_for_view(cfg, view, ctx).await;
 
         let mut collected: Vec<(String, ResourceDefinition)> = Vec::new();
         let mut uri_servers: HashMap<String, HashSet<String>> = HashMap::new();
@@ -756,10 +759,7 @@ impl McpHub {
         {
             let mut routes = write_unpoisoned(&self.resource_routes);
             if self.route_epoch.load(Ordering::SeqCst) == epoch {
-                routes.insert(
-                    (exposure_view.clone(), session_id.to_string()),
-                    routing.clone(),
-                );
+                routes.insert((ctx.view.clone(), ctx.session_id.clone()), routing.clone());
             }
         }
         (exposed, routing)
@@ -768,9 +768,7 @@ impl McpHub {
     async fn handle_resources_list(&self, ctx: &ClientSessionContext) -> Result<Value, McpError> {
         let cfg = read_unpoisoned(&self.config).clone();
         let view = self.resolve_view(&cfg, &ctx.view)?;
-        let (resources, _) = self
-            .list_resources_for_view(&cfg, &view, &ctx.view, &ctx.session_id)
-            .await;
+        let (resources, _) = self.list_resources_for_view(&cfg, &view, ctx).await;
         Ok(json!({ "resources": resources }))
     }
 
@@ -800,9 +798,7 @@ impl McpHub {
         let (server_id, upstream_uri) = match cached_route {
             Some(route) => route,
             None => {
-                let (_, fresh_routes) = self
-                    .list_resources_for_view(&cfg, &view, &ctx.view, &ctx.session_id)
-                    .await;
+                let (_, fresh_routes) = self.list_resources_for_view(&cfg, &view, ctx).await;
                 fresh_routes.get(&read_params.uri).cloned().ok_or_else(|| {
                     McpError::InvalidParams(format!("unknown resource URI '{}'", read_params.uri))
                 })?
@@ -831,16 +827,21 @@ impl McpHub {
         }
 
         self.supervisor
-            .read_resource(&cfg, &server_id, &ctx.session_id, &upstream_uri)
+            .read_resource_with_context(
+                &cfg,
+                &server_id,
+                &ctx.session_id,
+                &upstream_uri,
+                ctx.cwd.as_deref(),
+                &ctx.roots,
+            )
             .await
     }
 
     async fn handle_prompts_list(&self, ctx: &ClientSessionContext) -> Result<Value, McpError> {
         let cfg = read_unpoisoned(&self.config).clone();
         let view = self.resolve_view(&cfg, &ctx.view)?;
-        let caps_by_server = self
-            .fetch_capabilities_for_view(&cfg, &view, &ctx.session_id)
-            .await;
+        let caps_by_server = self.fetch_capabilities_for_view(&cfg, &view, ctx).await;
 
         let mut prompts: Vec<PromptDefinition> = Vec::new();
         for (server_id, caps) in caps_by_server {
@@ -906,12 +907,14 @@ impl McpHub {
         }
 
         self.supervisor
-            .get_prompt(
+            .get_prompt_with_context(
                 &cfg,
                 &server_id,
                 &ctx.session_id,
                 &upstream_prompt,
                 prompt_params.arguments.as_ref(),
+                ctx.cwd.as_deref(),
+                &ctx.roots,
             )
             .await
     }
@@ -1062,6 +1065,7 @@ mod tests {
     struct StubFactory {
         behaviors: Arc<StdMutex<HashMap<String, StubServerBehavior>>>,
         connect_counts: StdMutex<HashMap<String, usize>>,
+        recorded_cwds: StdMutex<Vec<(String, Option<PathBuf>)>>,
         list_changed_tx: StdMutex<Option<broadcast::Sender<String>>>,
         total_connects: AtomicUsize,
     }
@@ -1071,9 +1075,14 @@ mod tests {
             Self {
                 behaviors: Arc::new(StdMutex::new(HashMap::new())),
                 connect_counts: StdMutex::new(HashMap::new()),
+                recorded_cwds: StdMutex::new(Vec::new()),
                 list_changed_tx: StdMutex::new(None),
                 total_connects: AtomicUsize::new(0),
             }
+        }
+
+        fn recorded_cwds(&self) -> Vec<(String, Option<PathBuf>)> {
+            self.recorded_cwds.lock().unwrap().clone()
         }
 
         fn set_behavior(&self, server_id: &str, behavior: StubServerBehavior) {
@@ -1113,13 +1122,17 @@ mod tests {
             &self,
             server_id: &str,
             config: &ServerConfig,
-            _cwd: Option<&Path>,
+            cwd: Option<&Path>,
             _store: &dyn SecretStore,
             _events_tx: broadcast::Sender<DaemonEvent>,
             list_changed_tx: broadcast::Sender<String>,
         ) -> Result<Arc<dyn UpstreamTransport>, McpError> {
             *self.list_changed_tx.lock().unwrap() = Some(list_changed_tx);
             self.total_connects.fetch_add(1, Ordering::SeqCst);
+            self.recorded_cwds
+                .lock()
+                .unwrap()
+                .push((server_id.to_string(), cwd.map(Path::to_path_buf)));
             *self
                 .connect_counts
                 .lock()
@@ -1959,5 +1972,194 @@ mod tests {
             .collect();
         assert!(refreshed_names.contains(&"alpha__alpha_v2".to_string()));
         assert!(refreshed_names.contains(&"beta__beta_v2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn tools_list_fast_fails_degraded_server_in_backoff_without_stalling_healthy_server() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+        factory.set_behavior(
+            "flaky",
+            StubServerBehavior {
+                fail_connect: true,
+                ..Default::default()
+            },
+        );
+
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "healthy".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.servers.insert(
+            "flaky".to_string(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.profiles.get_mut("default").unwrap().servers =
+            vec!["healthy".to_string(), "flaky".to_string()];
+
+        let hub = McpHub::build(
+            cfg,
+            store,
+            audit,
+            factory.clone(),
+            None,
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let ctx = session(ExposureView::DefaultProfile);
+
+        // First call triggers failure on flaky and enters 5s backoff cooldown
+        let first = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/list".to_string(),
+                    params: None,
+                },
+            )
+            .await;
+        let first_tools: Vec<String> = first.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(first_tools.contains(&"healthy__echo".to_string()));
+        assert_eq!(factory.connect_count("flaky"), 1);
+
+        // Second call must fast-fail flaky instead of sleeping 5s
+        let start = tokio::time::Instant::now();
+        let second = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "tools/list".to_string(),
+                    params: None,
+                },
+            )
+            .await;
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "tools/list stalled on server in backoff: {:?}",
+            start.elapsed()
+        );
+        let second_tools: Vec<String> = second.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(second_tools.contains(&"healthy__echo".to_string()));
+        assert_eq!(factory.connect_count("flaky"), 1);
+    }
+
+    #[tokio::test]
+    async fn forwards_session_cwd_to_transport_factory() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+        factory.set_behavior(
+            "res_srv",
+            StubServerBehavior {
+                resources: vec![(
+                    ResourceDefinition {
+                        uri: "file:///a.md".to_string(),
+                        name: "A".to_string(),
+                        description: None,
+                        mime_type: None,
+                    },
+                    "hello".to_string(),
+                )],
+                ..Default::default()
+            },
+        );
+
+        let mut cfg = Config::default();
+        for srv in ["list_srv", "call_srv", "res_srv", "prompt_srv"] {
+            cfg.servers.insert(
+                srv.to_string(),
+                stdio_server_cfg("echo", LifecycleMode::PerSession),
+            );
+        }
+        cfg.profiles.get_mut("default").unwrap().servers = vec![
+            "list_srv".to_string(),
+            "call_srv".to_string(),
+            "res_srv".to_string(),
+            "prompt_srv".to_string(),
+        ];
+
+        let hub = McpHub::new(cfg, store, audit, factory.clone());
+        let expected_cwd = PathBuf::from("/tmp/vaulty-session-cwd");
+        let make_ctx = |view| ClientSessionContext {
+            session_id: "sess-cwd".to_string(),
+            client_name: "test-client".to_string(),
+            view,
+            cwd: Some(expected_cwd.clone()),
+            roots: vec![McpRoot {
+                uri: "file:///tmp/vaulty-session-cwd".to_string(),
+                name: Some("workspace".to_string()),
+            }],
+        };
+
+        let _ = hub
+            .handle_request(
+                &make_ctx(ExposureView::SingleServer("list_srv".to_string())),
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/list".to_string(),
+                    params: None,
+                },
+            )
+            .await;
+        let _ = hub
+            .handle_request(
+                &make_ctx(ExposureView::SingleServer("call_srv".to_string())),
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({ "name": "echo", "arguments": {} })),
+                },
+            )
+            .await;
+        let _ = hub
+            .handle_request(
+                &make_ctx(ExposureView::SingleServer("res_srv".to_string())),
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(3),
+                    method: "resources/read".to_string(),
+                    params: Some(json!({ "uri": "file:///a.md" })),
+                },
+            )
+            .await;
+        let _ = hub
+            .handle_request(
+                &make_ctx(ExposureView::SingleServer("prompt_srv".to_string())),
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(4),
+                    method: "prompts/get".to_string(),
+                    params: Some(json!({ "name": "summarize" })),
+                },
+            )
+            .await;
+
+        let recorded = factory.recorded_cwds();
+        assert_eq!(recorded.len(), 4);
+        for (srv, cwd) in recorded {
+            assert_eq!(
+                cwd.as_deref(),
+                Some(expected_cwd.as_path()),
+                "expected cwd forwarded for server '{srv}'"
+            );
+        }
     }
 }

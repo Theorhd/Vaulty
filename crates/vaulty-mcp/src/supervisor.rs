@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::time::Instant;
 use vaulty_core::config::{Config, LifecycleMode, ServerConfig};
 use vaulty_core::ipc::{DaemonEvent, ServerRuntimeState, ServerStatusSnapshot};
-use vaulty_vault::SecretStore;
+use vaulty_vault::{SecretStore, VaultError};
 
 use crate::error::RPC_ERR_METHOD_NOT_FOUND;
 use crate::protocol::{
@@ -60,6 +60,12 @@ fn instance_key_for(server_id: &str, config: &ServerConfig, session_id: &str) ->
     }
 }
 
+#[derive(Debug, Default)]
+struct EpochTracker {
+    server_epochs: HashMap<String, u64>,
+    session_epochs: HashMap<String, u64>,
+}
+
 pub struct UpstreamSupervisor {
     store: Arc<dyn SecretStore>,
     factory: Arc<dyn TransportFactory>,
@@ -71,6 +77,7 @@ pub struct UpstreamSupervisor {
     startup_locks: StdMutex<HashMap<InstanceKey, Arc<AsyncMutex<()>>>>,
     instances: StdMutex<HashMap<InstanceKey, ActiveInstance>>,
     health: StdMutex<HashMap<String, ServerHealthState>>,
+    epochs: StdMutex<EpochTracker>,
 }
 
 impl fmt::Debug for UpstreamSupervisor {
@@ -268,6 +275,7 @@ impl UpstreamSupervisor {
             startup_locks: StdMutex::new(HashMap::new()),
             instances: StdMutex::new(HashMap::new()),
             health: StdMutex::new(HashMap::new()),
+            epochs: StdMutex::new(EpochTracker::default()),
         }
     }
 
@@ -325,23 +333,106 @@ impl UpstreamSupervisor {
         health.get(server_id).and_then(|entry| entry.next_retry_at)
     }
 
-    fn mark_starting(&self, server_id: &str, enabled: bool) {
-        let snapshot = {
+    fn current_epochs(&self, server_id: &str, session_id: &str) -> (u64, u64) {
+        let epochs = lock_unpoisoned(&self.epochs);
+        (
+            epochs.server_epochs.get(server_id).copied().unwrap_or(0),
+            epochs.session_epochs.get(session_id).copied().unwrap_or(0),
+        )
+    }
+
+    fn bump_server_epoch(&self, server_id: &str) {
+        let mut epochs = lock_unpoisoned(&self.epochs);
+        let entry = epochs
+            .server_epochs
+            .entry(server_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn bump_session_epoch(&self, session_id: &str) {
+        let mut epochs = lock_unpoisoned(&self.epochs);
+        let entry = epochs
+            .session_epochs
+            .entry(session_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    /// Returns the remaining backoff cooldown if `server_id` is currently waiting to retry,
+    /// or `Some(Duration::MAX)` if its circuit breaker is open.
+    #[must_use]
+    pub fn retry_delay_remaining(&self, server_id: &str) -> Option<Duration> {
+        let health = lock_unpoisoned(&self.health);
+        let entry = health.get(server_id)?;
+        if entry.state == ServerRuntimeState::Failed {
+            return Some(Duration::MAX);
+        }
+        let retry_at = entry.next_retry_at?;
+        let now = Instant::now();
+        (retry_at > now).then(|| retry_at.duration_since(now))
+    }
+
+    fn check_backoff_fast_fail(&self, server_id: &str) -> Result<(), McpError> {
+        if let Some(remaining) = self.retry_delay_remaining(server_id) {
+            return Err(McpError::UpstreamUnavailable {
+                server: server_id.to_string(),
+                message: format!(
+                    "server is in backoff cooldown ({}ms remaining)",
+                    remaining.as_millis()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn mark_starting(&self, server_id: &str, enabled: bool) -> Option<ServerRuntimeState> {
+        let (prev_state, snapshot) = {
             let mut health = lock_unpoisoned(&self.health);
             let entry = health.entry(server_id.to_string()).or_default();
             entry.enabled = enabled;
             if entry.state == ServerRuntimeState::Starting {
+                return None;
+            }
+            let prev = entry.state;
+            entry.state = ServerRuntimeState::Starting;
+            (prev, entry.snapshot(server_id, None))
+        };
+        self.emit_snapshot(snapshot);
+        Some(prev_state)
+    }
+
+    fn restore_state_from_starting(&self, server_id: &str, prev_state: Option<ServerRuntimeState>) {
+        let Some(prev) = prev_state else {
+            return;
+        };
+        let snapshot = {
+            let mut health = lock_unpoisoned(&self.health);
+            let Some(entry) = health.get_mut(server_id) else {
+                return;
+            };
+            if entry.state != ServerRuntimeState::Starting {
                 return;
             }
-            entry.state = ServerRuntimeState::Starting;
+            entry.state = prev;
             entry.snapshot(server_id, None)
         };
         self.emit_snapshot(snapshot);
     }
 
-    fn mark_ready(&self, server_id: &str, enabled: bool, tool_count: usize) {
+    fn mark_ready_if_epoch_matches(
+        &self,
+        server_id: &str,
+        session_id: &str,
+        expected_epochs: (u64, u64),
+        enabled: bool,
+        tool_count: usize,
+    ) {
         let snapshot = {
             let mut health = lock_unpoisoned(&self.health);
+            if self.current_epochs(server_id, session_id) != expected_epochs {
+                return;
+            }
             let entry = health.entry(server_id.to_string()).or_default();
             entry.enabled = enabled;
             entry.state = ServerRuntimeState::Ready;
@@ -464,6 +555,7 @@ impl UpstreamSupervisor {
 
     fn drain_instances_for_server(&self, server_id: &str) -> Vec<(InstanceKey, ActiveInstance)> {
         let mut instances = lock_unpoisoned(&self.instances);
+        self.bump_server_epoch(server_id);
         let keys: Vec<InstanceKey> = instances
             .keys()
             .filter(|k| k.server_id() == server_id)
@@ -544,10 +636,33 @@ impl UpstreamSupervisor {
         server_id: &str,
         session_id: &str,
     ) -> Result<Arc<dyn UpstreamTransport>, McpError> {
+        self.ensure_ready_inner(
+            config,
+            server_id,
+            session_id,
+            self.cwd.as_deref(),
+            &self.roots,
+            false,
+        )
+        .await
+    }
+
+    async fn ensure_ready_inner(
+        &self,
+        config: &Config,
+        server_id: &str,
+        session_id: &str,
+        cwd: Option<&Path>,
+        roots: &[McpRoot],
+        fast_fail: bool,
+    ) -> Result<Arc<dyn UpstreamTransport>, McpError> {
         let server_cfg = self.server_config(config, server_id)?;
         let key = instance_key_for(server_id, server_cfg, session_id);
 
         self.check_circuit_breaker(server_id)?;
+        if fast_fail {
+            self.check_backoff_fast_fail(server_id)?;
+        }
 
         {
             let mut instances = lock_unpoisoned(&self.instances);
@@ -586,20 +701,33 @@ impl UpstreamSupervisor {
             self.check_circuit_breaker(server_id)?;
         }
 
+        if fast_fail {
+            self.check_backoff_fast_fail(server_id)?;
+        }
+
+        let (srv_epoch, sess_epoch) = self.current_epochs(server_id, session_id);
+
         if let Some(retry_at) = self.next_retry_at(server_id) {
             if retry_at > Instant::now() {
                 tokio::time::sleep_until(retry_at).await;
             }
         }
 
-        self.mark_starting(server_id, server_cfg.enabled);
+        if self.current_epochs(server_id, session_id) != (srv_epoch, sess_epoch) {
+            return Err(McpError::UpstreamUnavailable {
+                server: server_id.to_string(),
+                message: "server stopped or session closed during startup".into(),
+            });
+        }
+
+        let prev_state = self.mark_starting(server_id, server_cfg.enabled);
 
         let transport = match self
             .factory
             .connect(
                 server_id,
                 server_cfg,
-                self.cwd.as_deref(),
+                cwd,
                 self.store.as_ref(),
                 self.events_tx.clone(),
                 self.list_changed_tx.clone(),
@@ -607,6 +735,10 @@ impl UpstreamSupervisor {
             .await
         {
             Ok(t) => t,
+            Err(err @ McpError::Vault(VaultError::Locked)) => {
+                self.restore_state_from_starting(server_id, prev_state);
+                return Err(err);
+            }
             Err(err) => {
                 self.record_crash(server_id, server_cfg.enabled, err.to_string());
                 return Err(McpError::UpstreamUnavailable {
@@ -616,8 +748,13 @@ impl UpstreamSupervisor {
             }
         };
 
-        let capabilities = match perform_handshake(transport.as_ref(), self.roots.len()).await {
+        let capabilities = match perform_handshake(transport.as_ref(), roots.len()).await {
             Ok(caps) => caps,
+            Err(err @ McpError::Vault(VaultError::Locked)) => {
+                transport.shutdown().await;
+                self.restore_state_from_starting(server_id, prev_state);
+                return Err(err);
+            }
             Err(err) => {
                 transport.shutdown().await;
                 self.record_crash(server_id, server_cfg.enabled, err.to_string());
@@ -629,19 +766,45 @@ impl UpstreamSupervisor {
         };
 
         let tool_count = capabilities.tools.len();
-        {
+        let stale_startup = {
             let mut instances = lock_unpoisoned(&self.instances);
-            instances.insert(
-                key,
-                ActiveInstance {
-                    transport: Arc::clone(&transport),
-                    capabilities,
-                    capabilities_stale: false,
-                    last_used: Instant::now(),
-                },
-            );
+            if self.current_epochs(server_id, session_id) != (srv_epoch, sess_epoch) {
+                true
+            } else {
+                instances.insert(
+                    key,
+                    ActiveInstance {
+                        transport: Arc::clone(&transport),
+                        capabilities,
+                        capabilities_stale: false,
+                        last_used: Instant::now(),
+                    },
+                );
+                false
+            }
+        };
+
+        if stale_startup {
+            transport.shutdown().await;
+            let has_active = lock_unpoisoned(&self.instances)
+                .keys()
+                .any(|k| k.server_id() == server_id);
+            if !has_active {
+                self.restore_state_from_starting(server_id, prev_state);
+            }
+            return Err(McpError::UpstreamUnavailable {
+                server: server_id.to_string(),
+                message: "server stopped or session closed during startup".into(),
+            });
         }
-        self.mark_ready(server_id, server_cfg.enabled, tool_count);
+
+        self.mark_ready_if_epoch_matches(
+            server_id,
+            session_id,
+            (srv_epoch, sess_epoch),
+            server_cfg.enabled,
+            tool_count,
+        );
 
         Ok(transport)
     }
@@ -652,11 +815,47 @@ impl UpstreamSupervisor {
         server_id: &str,
         session_id: &str,
     ) -> Result<ServerCapabilitiesCache, McpError> {
+        self.list_capabilities_inner(
+            config,
+            server_id,
+            session_id,
+            self.cwd.as_deref(),
+            &self.roots,
+            false,
+        )
+        .await
+    }
+
+    /// Lists capabilities for `server_id`, failing immediately if the server is in backoff
+    /// cooldown or its circuit breaker is open so callers aggregating across servers never stall.
+    pub async fn list_capabilities_fast_fail(
+        &self,
+        config: &Config,
+        server_id: &str,
+        session_id: &str,
+        cwd: Option<&Path>,
+        roots: &[McpRoot],
+    ) -> Result<ServerCapabilitiesCache, McpError> {
+        self.list_capabilities_inner(config, server_id, session_id, cwd, roots, true)
+            .await
+    }
+
+    async fn list_capabilities_inner(
+        &self,
+        config: &Config,
+        server_id: &str,
+        session_id: &str,
+        cwd: Option<&Path>,
+        roots: &[McpRoot],
+        fast_fail: bool,
+    ) -> Result<ServerCapabilitiesCache, McpError> {
         let server_cfg = self.server_config(config, server_id)?;
         let key = instance_key_for(server_id, server_cfg, session_id);
 
         loop {
-            let _ = self.ensure_ready(config, server_id, session_id).await?;
+            let _ = self
+                .ensure_ready_inner(config, server_id, session_id, cwd, roots, fast_fail)
+                .await?;
             {
                 let mut instances = lock_unpoisoned(&self.instances);
                 if let Some(inst) = instances.get_mut(&key) {
@@ -725,15 +924,20 @@ impl UpstreamSupervisor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_rpc(
         &self,
         config: &Config,
         server_id: &str,
         session_id: &str,
+        cwd: Option<&Path>,
+        roots: &[McpRoot],
         method: &str,
         params: Option<&Value>,
     ) -> Result<Value, McpError> {
-        let transport = self.ensure_ready(config, server_id, session_id).await?;
+        let transport = self
+            .ensure_ready_inner(config, server_id, session_id, cwd, roots, false)
+            .await?;
         let server_cfg = self.server_config(config, server_id)?;
         let key = instance_key_for(server_id, server_cfg, session_id);
 
@@ -774,6 +978,29 @@ impl UpstreamSupervisor {
         tool_name: &str,
         arguments: &Value,
     ) -> Result<Value, McpError> {
+        self.call_tool_with_context(
+            config,
+            server_id,
+            session_id,
+            tool_name,
+            arguments,
+            self.cwd.as_deref(),
+            &self.roots,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_tool_with_context(
+        &self,
+        config: &Config,
+        server_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        cwd: Option<&Path>,
+        roots: &[McpRoot],
+    ) -> Result<Value, McpError> {
         let params_val = serde_json::to_value(CallToolRequestParams {
             name: tool_name,
             arguments,
@@ -784,6 +1011,8 @@ impl UpstreamSupervisor {
             config,
             server_id,
             session_id,
+            cwd,
+            roots,
             "tools/call",
             Some(params.as_value()),
         )
@@ -797,11 +1026,33 @@ impl UpstreamSupervisor {
         session_id: &str,
         uri: &str,
     ) -> Result<Value, McpError> {
+        self.read_resource_with_context(
+            config,
+            server_id,
+            session_id,
+            uri,
+            self.cwd.as_deref(),
+            &self.roots,
+        )
+        .await
+    }
+
+    pub async fn read_resource_with_context(
+        &self,
+        config: &Config,
+        server_id: &str,
+        session_id: &str,
+        uri: &str,
+        cwd: Option<&Path>,
+        roots: &[McpRoot],
+    ) -> Result<Value, McpError> {
         let params = serde_json::json!({ "uri": uri });
         self.execute_rpc(
             config,
             server_id,
             session_id,
+            cwd,
+            roots,
             "resources/read",
             Some(&params),
         )
@@ -816,6 +1067,29 @@ impl UpstreamSupervisor {
         name: &str,
         arguments: Option<&Value>,
     ) -> Result<Value, McpError> {
+        self.get_prompt_with_context(
+            config,
+            server_id,
+            session_id,
+            name,
+            arguments,
+            self.cwd.as_deref(),
+            &self.roots,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_prompt_with_context(
+        &self,
+        config: &Config,
+        server_id: &str,
+        session_id: &str,
+        name: &str,
+        arguments: Option<&Value>,
+        cwd: Option<&Path>,
+        roots: &[McpRoot],
+    ) -> Result<Value, McpError> {
         let params_val =
             serde_json::to_value(GetPromptRequestParams { name, arguments }).map_err(|e| {
                 McpError::Protocol(format!("failed to serialize prompts/get params: {e}"))
@@ -825,6 +1099,8 @@ impl UpstreamSupervisor {
             config,
             server_id,
             session_id,
+            cwd,
+            roots,
             "prompts/get",
             Some(params.as_value()),
         )
@@ -844,9 +1120,7 @@ impl UpstreamSupervisor {
         if !drained.is_empty() {
             self.set_stopping_if_running(server_id);
         }
-        for (_, inst) in drained {
-            inst.transport.shutdown().await;
-        }
+        self.shutdown_drained_instances(drained).await;
 
         let snapshot = {
             let mut health = lock_unpoisoned(&self.health);
@@ -865,6 +1139,7 @@ impl UpstreamSupervisor {
     pub async fn close_session(&self, session_id: &str) {
         let drained: Vec<(InstanceKey, ActiveInstance)> = {
             let mut instances = lock_unpoisoned(&self.instances);
+            self.bump_session_epoch(session_id);
             let keys: Vec<InstanceKey> = instances
                 .keys()
                 .filter(|k| {
@@ -962,7 +1237,7 @@ mod tests {
     use serde_json::json;
     use tokio::sync::Notify;
     use vaulty_core::config::TransportKind;
-    use vaulty_vault::InMemorySecretStore;
+    use vaulty_vault::{InMemorySecretStore, VaultError};
 
     use super::*;
 
@@ -1161,12 +1436,15 @@ mod tests {
     enum ConnectOutcome {
         Ok(Box<FakeTransportBehavior>),
         Err(String),
+        Locked,
     }
 
     #[derive(Debug, Default)]
     struct ServerMockPlan {
         connect_count: AtomicUsize,
         connect_delay: StdMutex<Duration>,
+        connect_started: StdMutex<Option<Arc<Notify>>>,
+        connect_release: StdMutex<Option<Arc<Notify>>>,
         outcomes: StdMutex<VecDeque<ConnectOutcome>>,
         default_behavior: StdMutex<Option<FakeTransportBehavior>>,
         spawned: StdMutex<Vec<Arc<FakeTransport>>>,
@@ -1177,6 +1455,7 @@ mod tests {
             match self {
                 Self::Ok(_) => f.write_str("ConnectOutcome::Ok(..)"),
                 Self::Err(msg) => f.debug_tuple("ConnectOutcome::Err").field(msg).finish(),
+                Self::Locked => f.write_str("ConnectOutcome::Locked"),
             }
         }
     }
@@ -1208,6 +1487,12 @@ mod tests {
         fn set_connect_delay(&self, server_id: &str, delay: Duration) {
             let plan = self.plan_for(server_id);
             *plan.connect_delay.lock().unwrap() = delay;
+        }
+
+        fn set_connect_gate(&self, server_id: &str, started: Arc<Notify>, release: Arc<Notify>) {
+            let plan = self.plan_for(server_id);
+            *plan.connect_started.lock().unwrap() = Some(started);
+            *plan.connect_release.lock().unwrap() = Some(release);
         }
 
         fn push_outcome(&self, server_id: &str, outcome: ConnectOutcome) {
@@ -1243,9 +1528,18 @@ mod tests {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            let started = plan.connect_started.lock().unwrap().clone();
+            let release = plan.connect_release.lock().unwrap().clone();
+            if let Some(started) = started {
+                started.notify_one();
+            }
+            if let Some(release) = release {
+                release.notified().await;
+            }
 
             let next = plan.outcomes.lock().unwrap().pop_front();
             let behavior = match next {
+                Some(ConnectOutcome::Locked) => return Err(McpError::Vault(VaultError::Locked)),
                 Some(ConnectOutcome::Err(msg)) => {
                     return Err(McpError::UpstreamUnavailable {
                         server: server_id.to_string(),
@@ -1799,5 +2093,134 @@ mod tests {
 
         fifth_shutdown_release.notify_one();
         assert!(call5_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn locked_vault_propagates_without_tripping_circuit_breaker() {
+        let factory = Arc::new(FakeTransportFactory::new());
+        for _ in 0..6 {
+            factory.push_outcome("svc", ConnectOutcome::Locked);
+        }
+        factory.push_outcome("svc", ConnectOutcome::Ok(Box::default()));
+
+        let (supervisor, _events_rx, _lc_rx) = make_supervisor(Arc::clone(&factory));
+        let supervisor = supervisor.with_backoff_override(Duration::from_secs(5));
+        let config = config_with_servers(vec![("svc", server_config(LifecycleMode::Shared, 300))]);
+
+        for _ in 0..6 {
+            let err = supervisor
+                .ensure_ready(&config, "svc", "s1")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, McpError::Vault(VaultError::Locked)),
+                "expected VaultError::Locked (-32003), got {err:?}"
+            );
+            assert_eq!(err.json_rpc_code(), -32003);
+            assert_ne!(
+                supervisor.status_snapshots(&config)[0].state,
+                ServerRuntimeState::Failed
+            );
+        }
+
+        assert_eq!(
+            supervisor.status_snapshots(&config)[0].state,
+            ServerRuntimeState::Stopped
+        );
+        supervisor.ensure_ready(&config, "svc", "s1").await.unwrap();
+        assert_eq!(
+            supervisor.status_snapshots(&config)[0].state,
+            ServerRuntimeState::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_server_and_close_session_during_connect_do_not_retain_zombie_instance() {
+        // Case 1: stop_server while factory.connect is paused
+        let factory = Arc::new(FakeTransportFactory::new());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        factory.set_connect_gate("svc", Arc::clone(&started), Arc::clone(&release));
+
+        let (supervisor, _events_rx, _lc_rx) = make_supervisor(Arc::clone(&factory));
+        let supervisor = Arc::new(supervisor);
+        let config = Arc::new(config_with_servers(vec![(
+            "svc",
+            server_config(LifecycleMode::Shared, 300),
+        )]));
+
+        let sup_task = Arc::clone(&supervisor);
+        let cfg_task = Arc::clone(&config);
+        let connect_task =
+            tokio::spawn(async move { sup_task.ensure_ready(&cfg_task, "svc", "s1").await });
+
+        started.notified().await;
+        supervisor.stop_server("svc").await;
+        release.notify_one();
+
+        let err = connect_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, McpError::UpstreamUnavailable { .. }));
+        assert!(factory.spawned("svc")[0]
+            .shutdown_called
+            .load(Ordering::SeqCst));
+        assert!(lock_unpoisoned(&supervisor.instances).is_empty());
+        assert_eq!(
+            supervisor.status_snapshots(&config)[0].state,
+            ServerRuntimeState::Stopped
+        );
+
+        // Case 2: close_session while factory.connect is paused
+        let started2 = Arc::new(Notify::new());
+        let release2 = Arc::new(Notify::new());
+        factory.set_connect_gate("per", Arc::clone(&started2), Arc::clone(&release2));
+        let config2 = Arc::new(config_with_servers(vec![(
+            "per",
+            server_config(LifecycleMode::PerSession, 300),
+        )]));
+
+        let sup_task2 = Arc::clone(&supervisor);
+        let cfg_task2 = Arc::clone(&config2);
+        let connect_task2 =
+            tokio::spawn(async move { sup_task2.ensure_ready(&cfg_task2, "per", "sess-z").await });
+
+        started2.notified().await;
+        supervisor.close_session("sess-z").await;
+        release2.notify_one();
+
+        let err2 = connect_task2.await.unwrap().unwrap_err();
+        assert!(matches!(err2, McpError::UpstreamUnavailable { .. }));
+        assert!(factory.spawned("per")[0]
+            .shutdown_called
+            .load(Ordering::SeqCst));
+        assert!(lock_unpoisoned(&supervisor.instances).is_empty());
+        assert_eq!(
+            supervisor.status_snapshots(&config2)[0].state,
+            ServerRuntimeState::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_delay_remaining_reports_cooldown_and_circuit_open() {
+        let factory = Arc::new(FakeTransportFactory::new());
+        for _ in 0..CIRCUIT_BREAKER_THRESHOLD {
+            factory.push_outcome("svc", ConnectOutcome::Err("boom".to_string()));
+        }
+
+        let (supervisor, _events_rx, _lc_rx) = make_supervisor(Arc::clone(&factory));
+        let supervisor = supervisor.with_backoff_override(Duration::from_millis(200));
+        let config = config_with_servers(vec![("svc", server_config(LifecycleMode::Shared, 300))]);
+
+        assert_eq!(supervisor.retry_delay_remaining("svc"), None);
+
+        // First failure puts server into backoff cooldown
+        assert!(supervisor.ensure_ready(&config, "svc", "s1").await.is_err());
+        let rem = supervisor.retry_delay_remaining("svc").unwrap();
+        assert!(rem > Duration::ZERO && rem <= Duration::from_millis(200));
+
+        // Exhaust circuit breaker threshold -> reports Duration::MAX
+        for _ in 1..CIRCUIT_BREAKER_THRESHOLD {
+            assert!(supervisor.ensure_ready(&config, "svc", "s1").await.is_err());
+        }
+        assert_eq!(supervisor.retry_delay_remaining("svc"), Some(Duration::MAX));
     }
 }
