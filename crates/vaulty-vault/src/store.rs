@@ -1,0 +1,517 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use vaulty_core::paths::write_atomic_secure;
+use zeroize::Zeroizing;
+
+use crate::envelope::{
+    open_with_dek, open_with_passphrase, peek_kdf_mode, seal_with_dek, seal_with_passphrase,
+    KdfMode, VaultPayload,
+};
+use crate::keyring_backend::{generate_random_32, MasterKeyProvider};
+use crate::VaultError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretNamespace {
+    Infra,
+    User,
+}
+
+impl SecretNamespace {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Infra => "infra",
+            Self::User => "user",
+        }
+    }
+}
+
+pub trait SecretStore: Send + Sync {
+    fn is_unlocked(&self) -> bool;
+    fn get(&self, ns: SecretNamespace, key: &str) -> Result<Zeroizing<String>, VaultError>;
+    fn set(
+        &self,
+        ns: SecretNamespace,
+        key: &str,
+        value: Zeroizing<String>,
+    ) -> Result<(), VaultError>;
+    fn delete(&self, ns: SecretNamespace, key: &str) -> Result<bool, VaultError>;
+    fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError>;
+    fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError>;
+}
+
+#[derive(Debug, Default)]
+pub struct InMemorySecretStore {
+    inner: RwLock<Option<VaultPayload>>,
+}
+
+impl InMemorySecretStore {
+    #[must_use]
+    pub fn unlocked() -> Self {
+        Self {
+            inner: RwLock::new(Some(VaultPayload::default())),
+        }
+    }
+
+    pub fn lock(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = None;
+        }
+    }
+}
+
+impl SecretStore for InMemorySecretStore {
+    fn is_unlocked(&self) -> bool {
+        self.inner.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn get(&self, ns: SecretNamespace, key: &str) -> Result<Zeroizing<String>, VaultError> {
+        let guard = self.inner.read().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_ref().ok_or(VaultError::Locked)?;
+        let map = match ns {
+            SecretNamespace::Infra => &payload.infra,
+            SecretNamespace::User => &payload.user,
+        };
+        map.get(key)
+            .map(|v| Zeroizing::new(v.clone()))
+            .ok_or_else(|| VaultError::NotFound {
+                namespace: ns.as_str(),
+                key: key.to_string(),
+            })
+    }
+
+    fn set(
+        &self,
+        ns: SecretNamespace,
+        key: &str,
+        value: Zeroizing<String>,
+    ) -> Result<(), VaultError> {
+        let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_mut().ok_or(VaultError::Locked)?;
+        let map = match ns {
+            SecretNamespace::Infra => &mut payload.infra,
+            SecretNamespace::User => &mut payload.user,
+        };
+        map.insert(key.to_string(), (*value).clone());
+        Ok(())
+    }
+
+    fn delete(&self, ns: SecretNamespace, key: &str) -> Result<bool, VaultError> {
+        let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_mut().ok_or(VaultError::Locked)?;
+        let map = match ns {
+            SecretNamespace::Infra => &mut payload.infra,
+            SecretNamespace::User => &mut payload.user,
+        };
+        Ok(map.remove(key).is_some())
+    }
+
+    fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError> {
+        let guard = self.inner.read().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_ref().ok_or(VaultError::Locked)?;
+        let map = match ns {
+            SecretNamespace::Infra => &payload.infra,
+            SecretNamespace::User => &payload.user,
+        };
+        Ok(map.keys().cloned().collect())
+    }
+
+    fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_mut().ok_or(VaultError::Locked)?;
+        extract_or_init_seed(payload)
+    }
+}
+
+fn extract_or_init_seed(payload: &mut VaultPayload) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    if let Some(b64) = &payload.oauth_signing_seed_b64 {
+        let bytes = Zeroizing::new(
+            STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|e| VaultError::InvalidEnvelope(format!("bad oauth seed: {e}")))?,
+        );
+        if bytes.len() != 32 {
+            return Err(VaultError::InvalidEnvelope(
+                "invalid oauth seed length".into(),
+            ));
+        }
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&bytes);
+        return Ok(out);
+    }
+    let seed = generate_random_32();
+    payload.oauth_signing_seed_b64 = Some(STANDARD.encode(seed.as_slice()));
+    Ok(seed)
+}
+
+enum UnlockSecret {
+    Dek(Zeroizing<[u8; 32]>),
+    Passphrase(Zeroizing<String>),
+}
+
+struct UnlockedState {
+    payload: VaultPayload,
+    secret: UnlockSecret,
+    last_activity: Instant,
+}
+
+pub struct FileVaultStore {
+    path: PathBuf,
+    keyring: Arc<dyn MasterKeyProvider>,
+    auto_lock: RwLock<Option<Duration>>,
+    state: RwLock<Option<UnlockedState>>,
+}
+
+impl std::fmt::Debug for FileVaultStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileVaultStore")
+            .field("path", &self.path)
+            .field("unlocked", &self.is_unlocked())
+            .finish()
+    }
+}
+
+impl FileVaultStore {
+    #[must_use]
+    pub fn new(path: PathBuf, keyring: Arc<dyn MasterKeyProvider>) -> Self {
+        Self {
+            path,
+            keyring,
+            auto_lock: RwLock::new(None),
+            state: RwLock::new(None),
+        }
+    }
+
+    pub fn set_auto_lock(&self, timeout: Option<Duration>) {
+        if let Ok(mut g) = self.auto_lock.write() {
+            *g = timeout;
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn init_keyring(&self) -> Result<(), VaultError> {
+        let dek = match self.keyring.load_dek()? {
+            Some(existing) => existing,
+            None => {
+                let fresh = generate_random_32();
+                self.keyring.store_dek(&fresh)?;
+                fresh
+            }
+        };
+        let payload = VaultPayload::default();
+        let sealed = seal_with_dek(&payload, &dek)?;
+        write_atomic_secure(&self.path, &sealed)?;
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        *guard = Some(UnlockedState {
+            payload,
+            secret: UnlockSecret::Dek(dek),
+            last_activity: Instant::now(),
+        });
+        Ok(())
+    }
+
+    pub fn init_passphrase(&self, passphrase: &str) -> Result<(), VaultError> {
+        let payload = VaultPayload::default();
+        let sealed = seal_with_passphrase(&payload, passphrase)?;
+        write_atomic_secure(&self.path, &sealed)?;
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        *guard = Some(UnlockedState {
+            payload,
+            secret: UnlockSecret::Passphrase(Zeroizing::new(passphrase.to_string())),
+            last_activity: Instant::now(),
+        });
+        Ok(())
+    }
+
+    pub fn kdf_mode(&self) -> Result<KdfMode, VaultError> {
+        let raw = fs::read(&self.path)
+            .map_err(|_| VaultError::NotInitialized(self.path.display().to_string()))?;
+        peek_kdf_mode(&raw)
+    }
+
+    pub fn unlock_keyring(&self) -> Result<(), VaultError> {
+        let raw = fs::read(&self.path)
+            .map_err(|_| VaultError::NotInitialized(self.path.display().to_string()))?;
+        let dek = self
+            .keyring
+            .load_dek()?
+            .ok_or_else(|| VaultError::Keyring("master key missing from OS keyring".into()))?;
+        let payload = open_with_dek(&raw, &dek)?;
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        *guard = Some(UnlockedState {
+            payload,
+            secret: UnlockSecret::Dek(dek),
+            last_activity: Instant::now(),
+        });
+        Ok(())
+    }
+
+    pub fn unlock_passphrase(&self, passphrase: &str) -> Result<(), VaultError> {
+        let raw = fs::read(&self.path)
+            .map_err(|_| VaultError::NotInitialized(self.path.display().to_string()))?;
+        let payload = open_with_passphrase(&raw, passphrase)?;
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        *guard = Some(UnlockedState {
+            payload,
+            secret: UnlockSecret::Passphrase(Zeroizing::new(passphrase.to_string())),
+            last_activity: Instant::now(),
+        });
+        Ok(())
+    }
+
+    pub fn lock(&self) {
+        if let Ok(mut g) = self.state.write() {
+            *g = None;
+        }
+    }
+
+    fn check_auto_lock(&self, guard: &mut Option<UnlockedState>) {
+        let timeout = self.auto_lock.read().ok().and_then(|g| *g);
+        if let (Some(limit), Some(unlocked)) = (timeout, guard.as_ref()) {
+            if unlocked.last_activity.elapsed() >= limit {
+                *guard = None;
+            }
+        }
+    }
+
+    fn persist(path: &Path, unlocked: &UnlockedState) -> Result<(), VaultError> {
+        let sealed = match &unlocked.secret {
+            UnlockSecret::Dek(dek) => seal_with_dek(&unlocked.payload, dek)?,
+            UnlockSecret::Passphrase(pass) => seal_with_passphrase(&unlocked.payload, pass)?,
+        };
+        write_atomic_secure(path, &sealed)?;
+        Ok(())
+    }
+}
+
+impl SecretStore for FileVaultStore {
+    fn is_unlocked(&self) -> bool {
+        let Ok(mut guard) = self.state.write() else {
+            return false;
+        };
+        self.check_auto_lock(&mut guard);
+        guard.is_some()
+    }
+
+    fn get(&self, ns: SecretNamespace, key: &str) -> Result<Zeroizing<String>, VaultError> {
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        self.check_auto_lock(&mut guard);
+        let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.last_activity = Instant::now();
+        let map = match ns {
+            SecretNamespace::Infra => &unlocked.payload.infra,
+            SecretNamespace::User => &unlocked.payload.user,
+        };
+        map.get(key)
+            .map(|v| Zeroizing::new(v.clone()))
+            .ok_or_else(|| VaultError::NotFound {
+                namespace: ns.as_str(),
+                key: key.to_string(),
+            })
+    }
+
+    fn set(
+        &self,
+        ns: SecretNamespace,
+        key: &str,
+        value: Zeroizing<String>,
+    ) -> Result<(), VaultError> {
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        self.check_auto_lock(&mut guard);
+        let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.last_activity = Instant::now();
+        let map = match ns {
+            SecretNamespace::Infra => &mut unlocked.payload.infra,
+            SecretNamespace::User => &mut unlocked.payload.user,
+        };
+        map.insert(key.to_string(), (*value).clone());
+        Self::persist(&self.path, unlocked)
+    }
+
+    fn delete(&self, ns: SecretNamespace, key: &str) -> Result<bool, VaultError> {
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        self.check_auto_lock(&mut guard);
+        let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.last_activity = Instant::now();
+        let map = match ns {
+            SecretNamespace::Infra => &mut unlocked.payload.infra,
+            SecretNamespace::User => &mut unlocked.payload.user,
+        };
+        let existed = map.remove(key).is_some();
+        if existed {
+            Self::persist(&self.path, unlocked)?;
+        }
+        Ok(existed)
+    }
+
+    fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError> {
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        self.check_auto_lock(&mut guard);
+        let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.last_activity = Instant::now();
+        let map = match ns {
+            SecretNamespace::Infra => &unlocked.payload.infra,
+            SecretNamespace::User => &unlocked.payload.user,
+        };
+        Ok(map.keys().cloned().collect())
+    }
+
+    fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        self.check_auto_lock(&mut guard);
+        let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.last_activity = Instant::now();
+        let had_seed = unlocked.payload.oauth_signing_seed_b64.is_some();
+        let seed = extract_or_init_seed(&mut unlocked.payload)?;
+        if !had_seed {
+            Self::persist(&self.path, unlocked)?;
+        }
+        Ok(seed)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct MockKeyring {
+        dek: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    }
+
+    impl MasterKeyProvider for MockKeyring {
+        fn load_dek(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+            Ok(self.dek.lock().unwrap().clone())
+        }
+        fn store_dek(&self, dek: &[u8; 32]) -> Result<(), VaultError> {
+            *self.dek.lock().unwrap() = Some(Zeroizing::new(*dek));
+            Ok(())
+        }
+        fn delete_dek(&self) -> Result<(), VaultError> {
+            *self.dek.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn keyring_vault_persists_isolated_namespaces_and_oauth_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keyring = Arc::new(MockKeyring::default());
+
+        let store = FileVaultStore::new(vault_path.clone(), keyring.clone());
+        store.init_keyring().unwrap();
+        assert!(store.is_unlocked());
+
+        store
+            .set(
+                SecretNamespace::Infra,
+                "github_token",
+                Zeroizing::new("ghp_123".into()),
+            )
+            .unwrap();
+        store
+            .set(
+                SecretNamespace::User,
+                "NUMEROS_CB_1",
+                Zeroizing::new("432423433234".into()),
+            )
+            .unwrap();
+        let seed1 = store.get_or_create_oauth_signing_seed().unwrap();
+
+        // Namespaces are strictly isolated
+        assert!(matches!(
+            store.get(SecretNamespace::Infra, "NUMEROS_CB_1"),
+            Err(VaultError::NotFound {
+                namespace: "infra",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.get(SecretNamespace::User, "github_token"),
+            Err(VaultError::NotFound {
+                namespace: "user",
+                ..
+            })
+        ));
+
+        // Lock clears memory; reopening from disk restores everything
+        store.lock();
+        assert!(!store.is_unlocked());
+        assert!(matches!(
+            store.get(SecretNamespace::Infra, "github_token"),
+            Err(VaultError::Locked)
+        ));
+
+        let reopened = FileVaultStore::new(vault_path, keyring);
+        reopened.unlock_keyring().unwrap();
+        assert_eq!(
+            reopened
+                .get(SecretNamespace::Infra, "github_token")
+                .unwrap()
+                .as_str(),
+            "ghp_123"
+        );
+        assert_eq!(
+            reopened
+                .get(SecretNamespace::User, "NUMEROS_CB_1")
+                .unwrap()
+                .as_str(),
+            "432423433234"
+        );
+        let seed2 = reopened.get_or_create_oauth_signing_seed().unwrap();
+        assert_eq!(seed1.as_slice(), seed2.as_slice());
+    }
+
+    #[test]
+    fn passphrase_vault_locks_after_inactivity_and_rejects_wrong_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keyring = Arc::new(MockKeyring::default());
+
+        let store = FileVaultStore::new(vault_path.clone(), keyring.clone());
+        store.init_passphrase("super-secret-pass").unwrap();
+        store
+            .set(
+                SecretNamespace::User,
+                "CCV_CB_1",
+                Zeroizing::new("3123".into()),
+            )
+            .unwrap();
+
+        // Simulate expired auto-lock
+        store.set_auto_lock(Some(Duration::from_nanos(1)));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!store.is_unlocked());
+        assert!(matches!(
+            store.get(SecretNamespace::User, "CCV_CB_1"),
+            Err(VaultError::Locked)
+        ));
+
+        // Wrong passphrase rejected, right passphrase restores access
+        store.set_auto_lock(None);
+        assert!(matches!(
+            store.unlock_passphrase("wrong"),
+            Err(VaultError::DecryptionFailed)
+        ));
+        store.unlock_passphrase("super-secret-pass").unwrap();
+        assert_eq!(
+            store
+                .get(SecretNamespace::User, "CCV_CB_1")
+                .unwrap()
+                .as_str(),
+            "3123"
+        );
+    }
+}
