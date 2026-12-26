@@ -5,6 +5,7 @@ members = [
     "crates/vaulty-vault",
     "crates/vaulty-mcp",
     "crates/vaulty-clients",
+    "crates/vaulty-cli",
 ]
 
 [workspace.package]
@@ -15,10 +16,12 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 aho-corasick = "1"
+anyhow = "1"
 argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 keyring = "3"
 percent-encoding = "2"
@@ -34,6 +37,7 @@ tokio-util = "0.7"
 toml = "0.8"
 toml_edit = "0.22"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
