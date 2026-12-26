@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use vaulty_core::paths::write_atomic_secure;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
     open_with_dek, open_with_passphrase, peek_kdf_mode, seal_with_dek, seal_with_passphrase,
@@ -73,11 +74,8 @@ impl SecretStore for InMemorySecretStore {
     fn get(&self, ns: SecretNamespace, key: &str) -> Result<Zeroizing<String>, VaultError> {
         let guard = self.inner.read().map_err(|_| VaultError::Locked)?;
         let payload = guard.as_ref().ok_or(VaultError::Locked)?;
-        let map = match ns {
-            SecretNamespace::Infra => &payload.infra,
-            SecretNamespace::User => &payload.user,
-        };
-        map.get(key)
+        namespace_map(payload, ns)
+            .get(key)
             .map(|v| Zeroizing::new(v.clone()))
             .ok_or_else(|| VaultError::NotFound {
                 namespace: ns.as_str(),
@@ -93,38 +91,51 @@ impl SecretStore for InMemorySecretStore {
     ) -> Result<(), VaultError> {
         let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
         let payload = guard.as_mut().ok_or(VaultError::Locked)?;
-        let map = match ns {
-            SecretNamespace::Infra => &mut payload.infra,
-            SecretNamespace::User => &mut payload.user,
-        };
-        map.insert(key.to_string(), (*value).clone());
+        if let Some(mut old) =
+            namespace_map_mut(payload, ns).insert(key.to_string(), (*value).clone())
+        {
+            old.zeroize();
+        }
         Ok(())
     }
 
     fn delete(&self, ns: SecretNamespace, key: &str) -> Result<bool, VaultError> {
         let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
         let payload = guard.as_mut().ok_or(VaultError::Locked)?;
-        let map = match ns {
-            SecretNamespace::Infra => &mut payload.infra,
-            SecretNamespace::User => &mut payload.user,
-        };
-        Ok(map.remove(key).is_some())
+        if let Some(mut old) = namespace_map_mut(payload, ns).remove(key) {
+            old.zeroize();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError> {
         let guard = self.inner.read().map_err(|_| VaultError::Locked)?;
         let payload = guard.as_ref().ok_or(VaultError::Locked)?;
-        let map = match ns {
-            SecretNamespace::Infra => &payload.infra,
-            SecretNamespace::User => &payload.user,
-        };
-        Ok(map.keys().cloned().collect())
+        Ok(namespace_map(payload, ns).keys().cloned().collect())
     }
 
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
         let payload = guard.as_mut().ok_or(VaultError::Locked)?;
         extract_or_init_seed(payload)
+    }
+}
+
+fn namespace_map(payload: &VaultPayload, ns: SecretNamespace) -> &BTreeMap<String, String> {
+    match ns {
+        SecretNamespace::Infra => &payload.infra,
+        SecretNamespace::User => &payload.user,
+    }
+}
+
+fn namespace_map_mut(
+    payload: &mut VaultPayload,
+    ns: SecretNamespace,
+) -> &mut BTreeMap<String, String> {
+    match ns {
+        SecretNamespace::Infra => &mut payload.infra,
+        SecretNamespace::User => &mut payload.user,
     }
 }
 
@@ -307,11 +318,8 @@ impl SecretStore for FileVaultStore {
         self.check_auto_lock(&mut guard);
         let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
         unlocked.last_activity = Instant::now();
-        let map = match ns {
-            SecretNamespace::Infra => &unlocked.payload.infra,
-            SecretNamespace::User => &unlocked.payload.user,
-        };
-        map.get(key)
+        namespace_map(&unlocked.payload, ns)
+            .get(key)
             .map(|v| Zeroizing::new(v.clone()))
             .ok_or_else(|| VaultError::NotFound {
                 namespace: ns.as_str(),
@@ -329,12 +337,23 @@ impl SecretStore for FileVaultStore {
         self.check_auto_lock(&mut guard);
         let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
         unlocked.last_activity = Instant::now();
-        let map = match ns {
-            SecretNamespace::Infra => &mut unlocked.payload.infra,
-            SecretNamespace::User => &mut unlocked.payload.user,
-        };
-        map.insert(key.to_string(), (*value).clone());
-        Self::persist(&self.path, unlocked)
+        let prev =
+            namespace_map_mut(&mut unlocked.payload, ns).insert(key.to_string(), (*value).clone());
+        if let Err(e) = Self::persist(&self.path, unlocked) {
+            let map = namespace_map_mut(&mut unlocked.payload, ns);
+            let rejected = match prev {
+                Some(old) => map.insert(key.to_string(), old),
+                None => map.remove(key),
+            };
+            if let Some(mut r) = rejected {
+                r.zeroize();
+            }
+            return Err(e);
+        }
+        if let Some(mut old) = prev {
+            old.zeroize();
+        }
+        Ok(())
     }
 
     fn delete(&self, ns: SecretNamespace, key: &str) -> Result<bool, VaultError> {
@@ -342,15 +361,15 @@ impl SecretStore for FileVaultStore {
         self.check_auto_lock(&mut guard);
         let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
         unlocked.last_activity = Instant::now();
-        let map = match ns {
-            SecretNamespace::Infra => &mut unlocked.payload.infra,
-            SecretNamespace::User => &mut unlocked.payload.user,
+        let Some(mut removed) = namespace_map_mut(&mut unlocked.payload, ns).remove(key) else {
+            return Ok(false);
         };
-        let existed = map.remove(key).is_some();
-        if existed {
-            Self::persist(&self.path, unlocked)?;
+        if let Err(e) = Self::persist(&self.path, unlocked) {
+            namespace_map_mut(&mut unlocked.payload, ns).insert(key.to_string(), removed);
+            return Err(e);
         }
-        Ok(existed)
+        removed.zeroize();
+        Ok(true)
     }
 
     fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError> {
@@ -358,11 +377,10 @@ impl SecretStore for FileVaultStore {
         self.check_auto_lock(&mut guard);
         let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
         unlocked.last_activity = Instant::now();
-        let map = match ns {
-            SecretNamespace::Infra => &unlocked.payload.infra,
-            SecretNamespace::User => &unlocked.payload.user,
-        };
-        Ok(map.keys().cloned().collect())
+        Ok(namespace_map(&unlocked.payload, ns)
+            .keys()
+            .cloned()
+            .collect())
     }
 
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
@@ -373,7 +391,12 @@ impl SecretStore for FileVaultStore {
         let had_seed = unlocked.payload.oauth_signing_seed_b64.is_some();
         let seed = extract_or_init_seed(&mut unlocked.payload)?;
         if !had_seed {
-            Self::persist(&self.path, unlocked)?;
+            if let Err(e) = Self::persist(&self.path, unlocked) {
+                if let Some(mut s) = unlocked.payload.oauth_signing_seed_b64.take() {
+                    s.zeroize();
+                }
+                return Err(e);
+            }
         }
         Ok(seed)
     }
@@ -513,5 +536,186 @@ mod tests {
                 .as_str(),
             "3123"
         );
+    }
+
+    #[test]
+    fn persist_failure_rolls_back_set_delete_and_oauth_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keyring = Arc::new(MockKeyring::default());
+
+        let store = FileVaultStore::new(vault_path.clone(), keyring.clone());
+        store.init_keyring().unwrap();
+        store
+            .set(
+                SecretNamespace::Infra,
+                "existing",
+                Zeroizing::new("v1".into()),
+            )
+            .unwrap();
+
+        // Force persist() to fail by replacing the vault file path with a directory.
+        fs::remove_file(&vault_path).unwrap();
+        fs::create_dir(&vault_path).unwrap();
+
+        assert!(store
+            .set(
+                SecretNamespace::Infra,
+                "new_key",
+                Zeroizing::new("new_val".into()),
+            )
+            .is_err());
+        assert!(matches!(
+            store.get(SecretNamespace::Infra, "new_key"),
+            Err(VaultError::NotFound {
+                namespace: "infra",
+                ..
+            })
+        ));
+        assert_eq!(
+            store.list_keys(SecretNamespace::Infra).unwrap(),
+            vec!["existing".to_string()]
+        );
+
+        assert!(store
+            .set(
+                SecretNamespace::Infra,
+                "existing",
+                Zeroizing::new("v2".into()),
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .get(SecretNamespace::Infra, "existing")
+                .unwrap()
+                .as_str(),
+            "v1"
+        );
+
+        assert!(store.delete(SecretNamespace::Infra, "existing").is_err());
+        assert_eq!(
+            store
+                .get(SecretNamespace::Infra, "existing")
+                .unwrap()
+                .as_str(),
+            "v1"
+        );
+
+        assert!(store.get_or_create_oauth_signing_seed().is_err());
+
+        // Restore path and verify subsequent retries succeed and persist to disk.
+        fs::remove_dir(&vault_path).unwrap();
+
+        store
+            .set(
+                SecretNamespace::Infra,
+                "existing",
+                Zeroizing::new("v2".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get(SecretNamespace::Infra, "existing")
+                .unwrap()
+                .as_str(),
+            "v2"
+        );
+
+        store
+            .set(
+                SecretNamespace::Infra,
+                "new_key",
+                Zeroizing::new("new_val".into()),
+            )
+            .unwrap();
+        assert!(store.delete(SecretNamespace::Infra, "existing").unwrap());
+        let seed = store.get_or_create_oauth_signing_seed().unwrap();
+
+        let reopened = FileVaultStore::new(vault_path, keyring);
+        reopened.unlock_keyring().unwrap();
+        assert!(matches!(
+            reopened.get(SecretNamespace::Infra, "existing"),
+            Err(VaultError::NotFound {
+                namespace: "infra",
+                ..
+            })
+        ));
+        assert_eq!(
+            reopened
+                .get(SecretNamespace::Infra, "new_key")
+                .unwrap()
+                .as_str(),
+            "new_val"
+        );
+        assert_eq!(
+            reopened
+                .get_or_create_oauth_signing_seed()
+                .unwrap()
+                .as_slice(),
+            seed.as_slice()
+        );
+    }
+
+    #[test]
+    fn overwrite_and_delete_work_for_in_memory_and_file_stores() {
+        let mem = InMemorySecretStore::unlocked();
+        mem.set(SecretNamespace::User, "k", Zeroizing::new("first".into()))
+            .unwrap();
+        mem.set(SecretNamespace::User, "k", Zeroizing::new("second".into()))
+            .unwrap();
+        assert_eq!(
+            mem.get(SecretNamespace::User, "k").unwrap().as_str(),
+            "second"
+        );
+        assert!(mem.delete(SecretNamespace::User, "k").unwrap());
+        assert!(!mem.delete(SecretNamespace::User, "k").unwrap());
+        assert!(matches!(
+            mem.get(SecretNamespace::User, "k"),
+            Err(VaultError::NotFound {
+                namespace: "user",
+                ..
+            })
+        ));
+        assert!(mem.list_keys(SecretNamespace::User).unwrap().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keyring = Arc::new(MockKeyring::default());
+        let file = FileVaultStore::new(vault_path.clone(), keyring.clone());
+        file.init_keyring().unwrap();
+        file.set(SecretNamespace::Infra, "k1", Zeroizing::new("first".into()))
+            .unwrap();
+        file.set(
+            SecretNamespace::Infra,
+            "k1",
+            Zeroizing::new("second".into()),
+        )
+        .unwrap();
+        file.set(SecretNamespace::Infra, "k2", Zeroizing::new("keep".into()))
+            .unwrap();
+        assert_eq!(
+            file.get(SecretNamespace::Infra, "k1").unwrap().as_str(),
+            "second"
+        );
+        assert!(file.delete(SecretNamespace::Infra, "k2").unwrap());
+        assert!(!file.delete(SecretNamespace::Infra, "k2").unwrap());
+        assert_eq!(
+            file.list_keys(SecretNamespace::Infra).unwrap(),
+            vec!["k1".to_string()]
+        );
+
+        let reopened = FileVaultStore::new(vault_path, keyring);
+        reopened.unlock_keyring().unwrap();
+        assert_eq!(
+            reopened.get(SecretNamespace::Infra, "k1").unwrap().as_str(),
+            "second"
+        );
+        assert!(matches!(
+            reopened.get(SecretNamespace::Infra, "k2"),
+            Err(VaultError::NotFound {
+                namespace: "infra",
+                ..
+            })
+        ));
     }
 }
