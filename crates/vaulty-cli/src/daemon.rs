@@ -1,0 +1,1064 @@
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, BufReader};
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use vaulty_core::config::{ApprovalMode, Config, TunnelDriverKind};
+use vaulty_core::ipc::{
+    CloudClientSummary, DaemonEvent, DaemonStatusSnapshot, IpcRequest, IpcResponse, LogEntryDto,
+    PairingSessionDto, TunnelStatusSnapshot,
+};
+use vaulty_core::paths::VaultyPaths;
+use vaulty_mcp::protocol::{JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse};
+use vaulty_mcp::secret_proxy::{AuditRecord, JsonlAuditSink};
+use vaulty_mcp::transport::{DefaultTransportFactory, TransportFactory};
+use vaulty_mcp::{ClientSessionContext, ExposureView, McpHub, RPC_ERR_INVALID_REQUEST};
+use vaulty_vault::envelope::KdfMode;
+use vaulty_vault::keyring_backend::OsKeyringMasterKey;
+use vaulty_vault::{FileVaultStore, SecretNamespace, SecretStore, VaultError};
+
+use crate::ipc_transport::{
+    parse_ndjson_line, read_ndjson_line, write_ndjson_line, BridgeInit, IpcHello, IpcListener,
+    IpcStream,
+};
+
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const MAX_LOG_ENTRIES: usize = 500;
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Optional remote-control hook plugged into the daemon by `vaulty-remote`.
+pub trait RemoteController: Send + Sync + fmt::Debug {
+    fn tunnel_status(&self) -> TunnelStatusSnapshot;
+    fn start_pairing(&self, profile: &str, ttl_secs: u64) -> Result<PairingSessionDto, String>;
+    fn list_cloud_clients(&self) -> Vec<CloudClientSummary>;
+    fn revoke_cloud_client(&self, client_id: &str) -> Result<bool, String>;
+}
+
+/// Metadata for a user secret returned by `IpcRequest::ListSecrets` (never contains secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSecretMetadata {
+    pub key: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub approval: ApprovalMode,
+    pub block_images: bool,
+    pub has_value: bool,
+}
+
+/// Response payload for `IpcRequest::ListSecrets` containing metadata only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretsListResponse {
+    pub vault_unlocked: bool,
+    pub infra_keys: Vec<String>,
+    pub user_secrets: Vec<UserSecretMetadata>,
+}
+
+/// Shared runtime state owned by a running Vaulty daemon.
+pub struct DaemonState {
+    pub paths: VaultyPaths,
+    pub store: Arc<FileVaultStore>,
+    pub hub: Arc<McpHub>,
+    pub config: RwLock<Config>,
+    pub logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
+    pub remote_controller: Arc<StdRwLock<Option<Arc<dyn RemoteController>>>>,
+    pub events_tx: broadcast::Sender<DaemonEvent>,
+    pub cancel_token: CancellationToken,
+    next_bridge_id: AtomicU64,
+}
+
+impl fmt::Debug for DaemonState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let log_count = self.logs.lock().map(|g| g.len()).unwrap_or(0);
+        let has_remote = self
+            .remote_controller
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        f.debug_struct("DaemonState")
+            .field("paths", &self.paths)
+            .field("store", &self.store)
+            .field("hub", &self.hub)
+            .field("log_count", &log_count)
+            .field("has_remote", &has_remote)
+            .field("cancel_token", &self.cancel_token)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DaemonState {
+    /// Records a daemon log entry in the bounded ring-buffer and broadcasts it to subscribers.
+    pub fn emit_log(&self, level: &str, source: &str, message: impl Into<String>) {
+        let entry = LogEntryDto {
+            timestamp_unix: unix_now(),
+            level: level.to_string(),
+            source: source.to_string(),
+            message: message.into(),
+        };
+        push_log_entry(&self.logs, entry.clone());
+        let _ = self.events_tx.send(DaemonEvent::Log(entry));
+    }
+
+    /// Installs or clears the optional remote controller hook.
+    pub fn set_remote_controller(&self, remote: Option<Arc<dyn RemoteController>>) {
+        let mut guard = self
+            .remote_controller
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = remote;
+    }
+
+    fn current_remote(&self) -> Option<Arc<dyn RemoteController>> {
+        self.remote_controller
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Handle to a running in-process daemon allowing inspection and clean shutdown.
+#[derive(Debug)]
+pub struct DaemonHandle {
+    state: Arc<DaemonState>,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl DaemonHandle {
+    #[must_use]
+    pub fn state(&self) -> &Arc<DaemonState> {
+        &self.state
+    }
+
+    #[must_use]
+    pub fn paths(&self) -> &VaultyPaths {
+        &self.state.paths
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &Arc<FileVaultStore> {
+        &self.state.store
+    }
+
+    #[must_use]
+    pub fn hub(&self) -> &Arc<McpHub> {
+        &self.state.hub
+    }
+
+    #[must_use]
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.state.cancel_token
+    }
+
+    pub fn set_remote_controller(&self, remote: Option<Arc<dyn RemoteController>>) {
+        self.state.set_remote_controller(remote);
+    }
+
+    /// Signals the daemon to begin shutting down cleanly.
+    pub fn shutdown(&self) {
+        self.state.cancel_token.cancel();
+    }
+
+    /// Consumes the handle and awaits the daemon task's completion.
+    pub async fn wait(self) -> anyhow::Result<()> {
+        self.task.await.context("daemon task panicked")?
+    }
+
+    /// Signals shutdown and awaits clean termination.
+    pub async fn shutdown_and_wait(self) -> anyhow::Result<()> {
+        self.state.cancel_token.cancel();
+        self.wait().await
+    }
+}
+
+/// Starts the Vaulty daemon on `paths`, returning once the IPC listener is bound and accepting connections.
+pub async fn start_daemon(
+    paths: VaultyPaths,
+    transport_factory: Option<Arc<dyn TransportFactory>>,
+    remote_hook: Option<Arc<dyn RemoteController>>,
+    cancel_token: CancellationToken,
+) -> anyhow::Result<DaemonHandle> {
+    paths
+        .ensure_dirs()
+        .context("failed to create Vaulty dirs")?;
+
+    let config_path = paths.config_file();
+    let cfg = if config_path.exists() {
+        Config::load_from(&config_path)
+            .with_context(|| format!("failed to load config from {}", config_path.display()))?
+    } else {
+        let default_cfg = Config::default();
+        default_cfg.save_to(&config_path).with_context(|| {
+            format!(
+                "failed to write default config to {}",
+                config_path.display()
+            )
+        })?;
+        default_cfg
+    };
+
+    let store = Arc::new(FileVaultStore::new(
+        paths.vault_file(),
+        Arc::new(OsKeyringMasterKey::default()),
+    ));
+    store.set_auto_lock(auto_lock_duration(cfg.daemon.auto_lock_secs));
+
+    let mut startup_warning: Option<String> = None;
+    if paths.vault_file().exists() && matches!(store.kdf_mode(), Ok(KdfMode::OsKeyringDek)) {
+        if let Err(err) = store.unlock_keyring() {
+            let msg = format!("failed to auto-unlock vault from OS keyring: {err}");
+            tracing::warn!("{msg}");
+            startup_warning = Some(msg);
+        }
+    }
+
+    let factory = transport_factory.unwrap_or_else(|| Arc::new(DefaultTransportFactory::new()));
+    let audit = Arc::new(JsonlAuditSink::new(paths.audit_file()));
+    let hub = Arc::new(McpHub::new(
+        cfg.clone(),
+        Arc::clone(&store) as Arc<dyn SecretStore>,
+        audit,
+        factory,
+    ));
+
+    let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+    let logs = Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)));
+
+    let state = Arc::new(DaemonState {
+        paths: paths.clone(),
+        store,
+        hub: Arc::clone(&hub),
+        config: RwLock::new(cfg),
+        logs: Arc::clone(&logs),
+        remote_controller: Arc::new(StdRwLock::new(remote_hook)),
+        events_tx: events_tx.clone(),
+        cancel_token: cancel_token.clone(),
+        next_bridge_id: AtomicU64::new(1),
+    });
+
+    if let Some(warning) = startup_warning {
+        state.emit_log("warn", "daemon", warning);
+    }
+
+    let endpoint = paths.ipc_endpoint();
+    let listener = IpcListener::bind(&endpoint)
+        .await
+        .with_context(|| format!("failed to bind IPC listener at {endpoint}"))?;
+
+    let relay_task = spawn_event_relay(Arc::clone(&hub), logs, events_tx, cancel_token.clone());
+    let sweep_task = spawn_idle_sweeper(Arc::clone(&hub), cancel_token.clone());
+
+    state.emit_log("info", "daemon", format!("daemon listening on {endpoint}"));
+
+    let accept_state = Arc::clone(&state);
+    let task = tokio::spawn(async move {
+        run_accept_loop(listener, accept_state, relay_task, sweep_task).await
+    });
+
+    Ok(DaemonHandle { state, task })
+}
+
+/// Runs the Vaulty daemon until Ctrl-C, SIGTERM, or an IPC `Shutdown` request.
+pub async fn run_daemon_until_signal(paths: VaultyPaths) -> anyhow::Result<()> {
+    let cancel_token = CancellationToken::new();
+    let handle = start_daemon(paths, None, None, cancel_token.clone()).await?;
+    let mut task = handle.task;
+
+    tokio::select! {
+        res = &mut task => {
+            res.context("daemon task panicked")?
+        }
+        _ = wait_for_shutdown_signal() => {
+            cancel_token.cancel();
+            task.await.context("daemon task panicked")?
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to install SIGTERM handler; waiting for Ctrl-C only");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn spawn_event_relay(
+    hub: Arc<McpHub>,
+    logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
+    events_tx: broadcast::Sender<DaemonEvent>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    let mut hub_events = hub.subscribe_events();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = hub_events.recv() => {
+                    match res {
+                        Ok(ev) => {
+                            if let DaemonEvent::Log(ref entry) = ev {
+                                push_log_entry(&logs, entry.clone());
+                            }
+                            let _ = events_tx.send(ev);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "daemon event relay lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_idle_sweeper(hub: Arc<McpHub>, cancel: CancellationToken) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    hub.sweep_idle().await;
+                }
+            }
+        }
+    })
+}
+
+async fn run_accept_loop(
+    mut listener: IpcListener,
+    state: Arc<DaemonState>,
+    relay_task: JoinHandle<()>,
+    sweep_task: JoinHandle<()>,
+) -> anyhow::Result<()> {
+    let mut conn_tasks: JoinSet<()> = JoinSet::new();
+    let cancel = state.cancel_token.clone();
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok(stream) => {
+                        let conn_state = Arc::clone(&state);
+                        conn_tasks.spawn(async move {
+                            handle_ipc_connection(stream, conn_state).await;
+                        });
+                    }
+                    Err(err) => {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        tracing::error!(error = %err, "IPC accept error");
+                    }
+                }
+            }
+        }
+    }
+
+    // Drop the listener immediately so the Unix socket file is cleaned up promptly.
+    drop(listener);
+
+    let drain = async { while conn_tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
+        .await
+        .is_err()
+    {
+        conn_tasks.abort_all();
+    }
+
+    let _ = relay_task.await;
+    let _ = sweep_task.await;
+    Ok(())
+}
+
+async fn handle_ipc_connection(stream: IpcStream, state: Arc<DaemonState>) {
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let line = match read_ndjson_line(&mut reader).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(err) => {
+            let resp = IpcResponse::error("protocol_error", err.to_string());
+            let _ = write_ndjson_line(&mut write_half, &resp).await;
+            return;
+        }
+    };
+
+    let hello: IpcHello = match parse_ndjson_line(&line) {
+        Ok(hello) => hello,
+        Err(err) => {
+            let resp = IpcResponse::error("protocol_error", err.to_string());
+            let _ = write_ndjson_line(&mut write_half, &resp).await;
+            return;
+        }
+    };
+
+    match hello {
+        IpcHello::Control { request } => match request {
+            IpcRequest::SubscribeEvents => {
+                handle_subscribe_events(reader, write_half, state).await;
+            }
+            IpcRequest::Shutdown => {
+                match IpcResponse::ok(&serde_json::json!({ "shutting_down": true })) {
+                    Ok(resp) => {
+                        let _ = write_ndjson_line(&mut write_half, &resp).await;
+                    }
+                    Err(err) => {
+                        let resp = IpcResponse::error("internal_error", err.to_string());
+                        let _ = write_ndjson_line(&mut write_half, &resp).await;
+                    }
+                }
+                state.cancel_token.cancel();
+            }
+            other => {
+                let resp = handle_control_request(&state, other).await;
+                let _ = write_ndjson_line(&mut write_half, &resp).await;
+            }
+        },
+        IpcHello::Bridge { init } => {
+            handle_bridge_connection(reader, write_half, state, init).await;
+        }
+    }
+}
+
+async fn handle_subscribe_events(
+    mut reader: BufReader<tokio::io::ReadHalf<IpcStream>>,
+    mut writer: tokio::io::WriteHalf<IpcStream>,
+    state: Arc<DaemonState>,
+) {
+    let mut rx = state.events_tx.subscribe();
+    let mut eof_buf = [0u8; 64];
+
+    loop {
+        tokio::select! {
+            _ = state.cancel_token.cancelled() => break,
+            read_res = reader.read(&mut eof_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            ev_res = rx.recv() => {
+                match ev_res {
+                    Ok(ev) => {
+                        if write_ndjson_line(&mut writer, &ev).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "IPC event subscriber lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches a non-streaming IPC control request against `state`.
+pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) -> IpcResponse {
+    match request {
+        IpcRequest::Ping => ok_json(&serde_json::json!({ "pong": true })),
+        IpcRequest::Status => {
+            let cfg = state.config.read().await.clone();
+            let tunnel = match state.current_remote() {
+                Some(remote) => remote.tunnel_status(),
+                None => default_tunnel_status(&cfg),
+            };
+            let snapshot = DaemonStatusSnapshot {
+                pid: std::process::id(),
+                vault_unlocked: state.store.is_unlocked(),
+                http_bind: format!("{}:{}", cfg.daemon.host, cfg.daemon.port),
+                tunnel,
+                pending_approvals: state.hub.approval_broker().pending_requests().len(),
+                servers: state.hub.server_statuses(),
+            };
+            ok_json(&snapshot)
+        }
+        IpcRequest::ListServers => ok_json(&state.hub.server_statuses()),
+        IpcRequest::ToggleServer { name, enabled } => {
+            if let Err(err) = state.hub.toggle_server(&name, enabled).await {
+                return IpcResponse::error("invalid_params", err.to_string());
+            }
+            let mut cfg = state.config.write().await;
+            if let Some(server) = cfg.servers.get_mut(&name) {
+                server.enabled = enabled;
+            }
+            if let Err(err) = cfg.save_to(&state.paths.config_file()) {
+                return IpcResponse::error("config_save_failed", err.to_string());
+            }
+            ok_json(&serde_json::json!({ "name": name, "enabled": enabled }))
+        }
+        IpcRequest::RestartServer { name } => match state.hub.restart_server(&name).await {
+            Ok(()) => ok_json(&serde_json::json!({ "name": name, "restarted": true })),
+            Err(err) => IpcResponse::error("invalid_params", err.to_string()),
+        },
+        IpcRequest::ReloadConfig => {
+            let new_cfg = match Config::load_from(&state.paths.config_file()) {
+                Ok(cfg) => cfg,
+                Err(err) => return IpcResponse::error("config_reload_failed", err.to_string()),
+            };
+            state
+                .store
+                .set_auto_lock(auto_lock_duration(new_cfg.daemon.auto_lock_secs));
+            state.hub.reload_config(new_cfg.clone()).await;
+            *state.config.write().await = new_cfg;
+            ok_json(&serde_json::json!({ "reloaded": true }))
+        }
+        IpcRequest::ListSecrets => {
+            let unlocked = state.store.is_unlocked();
+            let infra_keys = if unlocked {
+                state
+                    .store
+                    .list_keys(SecretNamespace::Infra)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let stored_user_keys: HashSet<String> = if unlocked {
+                state
+                    .store
+                    .list_keys(SecretNamespace::User)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let cfg = state.config.read().await;
+            let user_secrets = cfg
+                .user_secrets
+                .iter()
+                .map(|(key, policy)| UserSecretMetadata {
+                    key: key.clone(),
+                    description: policy.description.clone(),
+                    tags: policy.tags.clone(),
+                    allowed_tools: policy.allowed_tools.clone(),
+                    approval: policy.approval,
+                    block_images: policy.block_images,
+                    has_value: stored_user_keys.contains(key),
+                })
+                .collect();
+            ok_json(&SecretsListResponse {
+                vault_unlocked: unlocked,
+                infra_keys,
+                user_secrets,
+            })
+        }
+        IpcRequest::GetAuditLog { limit } => match read_audit_tail(&state.paths, limit).await {
+            Ok(records) => ok_json(&records),
+            Err(err) => IpcResponse::error("audit_read_failed", err.to_string()),
+        },
+        IpcRequest::ListPendingApprovals => {
+            ok_json(&state.hub.approval_broker().pending_requests())
+        }
+        IpcRequest::ResolveApproval {
+            request_id,
+            decision,
+        } => {
+            if state.hub.approval_broker().resolve(&request_id, decision) {
+                ok_json(&serde_json::json!({ "resolved": true, "request_id": request_id }))
+            } else {
+                IpcResponse::error(
+                    "approval_not_found",
+                    format!("no pending approval request '{request_id}'"),
+                )
+            }
+        }
+        IpcRequest::LockVault => {
+            state.store.lock();
+            ok_json(&serde_json::json!({ "vault_unlocked": false }))
+        }
+        IpcRequest::UnlockVault { passphrase } => {
+            let store = Arc::clone(&state.store);
+            let res = match passphrase {
+                Some(pass) => {
+                    tokio::task::spawn_blocking(move || store.unlock_passphrase(pass.expose()))
+                        .await
+                }
+                None => tokio::task::spawn_blocking(move || store.unlock_keyring()).await,
+            };
+            match res {
+                Ok(Ok(())) => ok_json(&serde_json::json!({ "vault_unlocked": true })),
+                Ok(Err(err)) => map_vault_unlock_error(err),
+                Err(err) => IpcResponse::error("internal_error", err.to_string()),
+            }
+        }
+        IpcRequest::StartPairing { profile, ttl_secs } => match state.current_remote() {
+            Some(remote) => match remote.start_pairing(&profile, ttl_secs) {
+                Ok(dto) => ok_json(&dto),
+                Err(msg) => IpcResponse::error("pairing_failed", msg),
+            },
+            None => IpcResponse::error("remote_unavailable", "Remote HTTP server is not running"),
+        },
+        IpcRequest::ListCloudClients => match state.current_remote() {
+            Some(remote) => ok_json(&remote.list_cloud_clients()),
+            None => IpcResponse::error("remote_unavailable", "Remote HTTP server is not running"),
+        },
+        IpcRequest::RevokeCloudClient { client_id } => match state.current_remote() {
+            Some(remote) => match remote.revoke_cloud_client(&client_id) {
+                Ok(revoked) => {
+                    ok_json(&serde_json::json!({ "revoked": revoked, "client_id": client_id }))
+                }
+                Err(msg) => IpcResponse::error("revoke_failed", msg),
+            },
+            None => IpcResponse::error("remote_unavailable", "Remote HTTP server is not running"),
+        },
+        IpcRequest::SubscribeEvents | IpcRequest::Shutdown => IpcResponse::error(
+            "invalid_request",
+            "streaming or shutdown control requests must be handled at connection level",
+        ),
+    }
+}
+
+async fn handle_bridge_connection(
+    mut reader: BufReader<tokio::io::ReadHalf<IpcStream>>,
+    mut writer: tokio::io::WriteHalf<IpcStream>,
+    state: Arc<DaemonState>,
+    init: BridgeInit,
+) {
+    let seq = state.next_bridge_id.fetch_add(1, Ordering::Relaxed);
+    let session_id = format!("bridge-{seq}");
+    let view = resolve_bridge_view(init.profile, init.server);
+
+    let ctx = Arc::new(ClientSessionContext {
+        session_id: session_id.clone(),
+        client_name: init.client_name,
+        view,
+        cwd: init.cwd,
+        roots: init.roots,
+    });
+
+    let mut targeted_rx = state.hub.subscribe_targeted_notifications();
+    let (resp_tx, mut resp_rx) = mpsc::channel::<JsonRpcResponse>(64);
+    let mut in_flight: JoinSet<()> = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            _ = state.cancel_token.cancelled() => break,
+            _ = in_flight.join_next(), if !in_flight.is_empty() => {}
+            line_res = read_ndjson_line(&mut reader) => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        handle_bridge_line(
+                            &line,
+                            &state.hub,
+                            &ctx,
+                            &resp_tx,
+                            &mut in_flight,
+                        );
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            Some(resp) = resp_rx.recv() => {
+                if write_ndjson_line(&mut writer, &resp).await.is_err() {
+                    break;
+                }
+            }
+            notif_res = targeted_rx.recv() => {
+                match notif_res {
+                    Ok(notif) => {
+                        let matches_session = notif.session_id.is_none()
+                            || notif.session_id.as_deref() == Some(session_id.as_str());
+                        if matches_session
+                            && write_ndjson_line(&mut writer, &notif.notification)
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            skipped,
+                            "bridge targeted notification channel lagged"
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    in_flight.abort_all();
+    while in_flight.join_next().await.is_some() {}
+    state.hub.close_session(&session_id).await;
+}
+
+fn handle_bridge_line(
+    line: &str,
+    hub: &Arc<McpHub>,
+    ctx: &Arc<ClientSessionContext>,
+    resp_tx: &mpsc::Sender<JsonRpcResponse>,
+    in_flight: &mut JoinSet<()>,
+) {
+    let val: Value = match parse_ndjson_line(line) {
+        Ok(val) => val,
+        Err(err) => {
+            let resp = JsonRpcResponse::err(
+                None,
+                JsonRpcError {
+                    code: RPC_ERR_INVALID_REQUEST,
+                    message: err.to_string(),
+                    data: None,
+                },
+            );
+            let _ = resp_tx.try_send(resp);
+            return;
+        }
+    };
+
+    // JSON-RPC 2.0 notifications omit `"id"`; do not send a reply.
+    if val.get("id").is_none() {
+        return;
+    }
+
+    let maybe_id = val
+        .get("id")
+        .and_then(|v| serde_json::from_value::<JsonRpcId>(v.clone()).ok());
+
+    let rpc_req: JsonRpcRequest = match serde_json::from_value(val) {
+        Ok(req) => req,
+        Err(_) => {
+            let resp = JsonRpcResponse::err(
+                maybe_id,
+                JsonRpcError {
+                    code: RPC_ERR_INVALID_REQUEST,
+                    message: "invalid JSON-RPC request".to_string(),
+                    data: None,
+                },
+            );
+            let _ = resp_tx.try_send(resp);
+            return;
+        }
+    };
+
+    let hub = Arc::clone(hub);
+    let ctx = Arc::clone(ctx);
+    let tx = resp_tx.clone();
+    in_flight.spawn(async move {
+        let resp = hub.handle_request(&ctx, rpc_req).await;
+        let _ = tx.send(resp).await;
+    });
+}
+
+fn resolve_bridge_view(profile: Option<String>, server: Option<String>) -> ExposureView {
+    if let Some(srv) = server {
+        ExposureView::SingleServer(srv)
+    } else if let Some(p) = profile {
+        if p == "default" {
+            ExposureView::DefaultProfile
+        } else {
+            ExposureView::Profile(p)
+        }
+    } else {
+        ExposureView::DefaultProfile
+    }
+}
+
+fn auto_lock_duration(auto_lock_secs: u64) -> Option<Duration> {
+    if auto_lock_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(auto_lock_secs))
+    }
+}
+
+fn default_tunnel_status(cfg: &Config) -> TunnelStatusSnapshot {
+    TunnelStatusSnapshot {
+        active: false,
+        driver: tunnel_driver_name(cfg.tunnel.driver).to_string(),
+        public_url: if cfg.tunnel.public_url.is_empty() {
+            None
+        } else {
+            Some(cfg.tunnel.public_url.clone())
+        },
+        profile: cfg.tunnel.profile.clone(),
+        last_error: None,
+    }
+}
+
+fn tunnel_driver_name(driver: TunnelDriverKind) -> &'static str {
+    match driver {
+        TunnelDriverKind::None => "none",
+        TunnelDriverKind::Tailscale => "tailscale",
+        TunnelDriverKind::CloudflaredQuick => "cloudflared_quick",
+        TunnelDriverKind::CloudflaredNamed => "cloudflared_named",
+        TunnelDriverKind::External => "external",
+    }
+}
+
+fn ok_json<T: Serialize>(value: &T) -> IpcResponse {
+    match IpcResponse::ok(value) {
+        Ok(resp) => resp,
+        Err(err) => IpcResponse::error("serialization_error", err.to_string()),
+    }
+}
+
+fn map_vault_unlock_error(err: VaultError) -> IpcResponse {
+    match err {
+        VaultError::NotInitialized(_) => {
+            IpcResponse::error("vault_not_initialized", "vault is not initialized")
+        }
+        VaultError::DecryptionFailed => IpcResponse::error(
+            "decryption_failed",
+            "vault decryption failed (wrong key/passphrase or corrupted file)",
+        ),
+        VaultError::Keyring(msg) => IpcResponse::error("keyring_error", msg),
+        other => IpcResponse::error("vault_unlock_failed", other.to_string()),
+    }
+}
+
+async fn read_audit_tail(paths: &VaultyPaths, limit: usize) -> std::io::Result<Vec<AuditRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let path = paths.audit_file();
+    tokio::task::spawn_blocking(move || read_audit_tail_sync(&path, limit))
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+fn read_audit_tail_sync(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<AuditRecord>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+
+    let mut ring: VecDeque<AuditRecord> = VecDeque::with_capacity(limit);
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<AuditRecord>(trimmed) {
+            Ok(rec) => {
+                if ring.len() >= limit {
+                    ring.pop_front();
+                }
+                ring.push_back(rec);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "skipping malformed audit log line");
+            }
+        }
+    }
+
+    Ok(ring.into_iter().collect())
+}
+
+fn push_log_entry(logs: &StdMutex<VecDeque<LogEntryDto>>, entry: LogEntryDto) {
+    if let Ok(mut guard) = logs.lock() {
+        while guard.len() >= MAX_LOG_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use vaulty_core::config::{UserSecretPolicy, CURRENT_CONFIG_VERSION};
+    use vaulty_core::ipc::RedactedString;
+    use vaulty_core::Platform;
+    use vaulty_mcp::secret_proxy::{AuditOutcome, AuditSink};
+
+    fn test_paths(dir: &tempfile::TempDir) -> VaultyPaths {
+        let home = dir.path().to_string_lossy().to_string();
+        VaultyPaths::resolve_with(Platform::current(), |k| match k {
+            "VAULTY_HOME" => Some(home.clone()),
+            "USER" => Some("tester".to_string()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_bridge_view_maps_server_profile_and_default() {
+        assert_eq!(
+            resolve_bridge_view(None, Some("github".into())),
+            ExposureView::SingleServer("github".into())
+        );
+        assert_eq!(
+            resolve_bridge_view(Some("cloud-safe".into()), None),
+            ExposureView::Profile("cloud-safe".into())
+        );
+        assert_eq!(
+            resolve_bridge_view(Some("default".into()), None),
+            ExposureView::DefaultProfile
+        );
+        assert_eq!(
+            resolve_bridge_view(None, None),
+            ExposureView::DefaultProfile
+        );
+    }
+
+    #[tokio::test]
+    async fn log_ring_buffer_caps_at_500_entries_and_audit_tail_returns_last_n() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let logs = Arc::new(StdMutex::new(VecDeque::new()));
+        for i in 0..550u64 {
+            push_log_entry(
+                &logs,
+                LogEntryDto {
+                    timestamp_unix: i,
+                    level: "info".into(),
+                    source: "test".into(),
+                    message: format!("msg-{i}"),
+                },
+            );
+        }
+        {
+            let guard = logs.lock().unwrap();
+            assert_eq!(guard.len(), 500);
+            assert_eq!(guard.front().unwrap().timestamp_unix, 50);
+            assert_eq!(guard.back().unwrap().timestamp_unix, 549);
+        }
+
+        assert!(read_audit_tail(&paths, 10).await.unwrap().is_empty());
+
+        let sink = JsonlAuditSink::new(paths.audit_file());
+        for i in 0..5u64 {
+            sink.record(AuditRecord {
+                timestamp_unix: 1000 + i,
+                session_id: format!("bridge-{i}"),
+                client_name: "test".into(),
+                profile: "default".into(),
+                server_id: "srv".into(),
+                tool_name: "tool".into(),
+                secret_keys: vec!["KEY".into()],
+                outcome: AuditOutcome::Approved,
+            });
+        }
+
+        let tail = read_audit_tail(&paths, 2).await.unwrap();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].timestamp_unix, 1003);
+        assert_eq!(tail[1].timestamp_unix, 1004);
+    }
+
+    #[tokio::test]
+    async fn list_secrets_and_remote_unavailable_and_unlock_errors_never_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.user_secrets.insert(
+            "API_KEY".into(),
+            UserSecretPolicy {
+                description: "My API key".into(),
+                tags: vec!["api".into()],
+                ..UserSecretPolicy::default()
+            },
+        );
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let cancel = CancellationToken::new();
+        let handle = start_daemon(paths.clone(), None, None, cancel.clone())
+            .await
+            .unwrap();
+
+        let endpoint = paths.ipc_endpoint();
+        // Remote unavailable when no RemoteController hook is provided
+        let remote_resp = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::StartPairing {
+                profile: "default".into(),
+                ttl_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            remote_resp,
+            IpcResponse::Error { ref code, .. } if code == "remote_unavailable"
+        ));
+
+        // UnlockVault on uninitialized vault returns vault_not_initialized without echoing passphrase
+        let secret_pass = "never-echo-this-passphrase";
+        let unlock_resp = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::UnlockVault {
+                passphrase: Some(RedactedString::new(secret_pass)),
+            },
+        )
+        .await
+        .unwrap();
+        let wire = serde_json::to_string(&unlock_resp).unwrap();
+        assert!(!wire.contains(secret_pass));
+        assert!(matches!(
+            unlock_resp,
+            IpcResponse::Error { ref code, .. } if code == "vault_not_initialized"
+        ));
+
+        // ListSecrets while locked returns metadata only with has_value = false
+        let secrets_resp =
+            crate::ipc_transport::IpcClient::request(&endpoint, &IpcRequest::ListSecrets)
+                .await
+                .unwrap();
+        match secrets_resp {
+            IpcResponse::Ok { data } => {
+                let parsed: SecretsListResponse = serde_json::from_value(data).unwrap();
+                assert!(!parsed.vault_unlocked);
+                assert!(parsed.infra_keys.is_empty());
+                assert_eq!(parsed.user_secrets.len(), 1);
+                assert_eq!(parsed.user_secrets[0].key, "API_KEY");
+                assert!(!parsed.user_secrets[0].has_value);
+            }
+            other => panic!("expected Ok response, got {other:?}"),
+        }
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+}
