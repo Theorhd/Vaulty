@@ -1,3 +1,4 @@
+pub mod dlp;
 pub mod error;
 pub mod protocol;
 
