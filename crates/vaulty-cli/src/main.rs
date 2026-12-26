@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -76,10 +77,17 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn run_status(paths: &VaultyPaths, json_output: bool) -> anyhow::Result<()> {
     let endpoint = paths.ipc_endpoint();
-    match IpcClient::request(&endpoint, &IpcRequest::Status).await {
-        Ok(IpcResponse::Ok { data }) => {
+    match tokio::time::timeout(
+        STATUS_REQUEST_TIMEOUT,
+        IpcClient::request(&endpoint, &IpcRequest::Status),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::Ok { data })) => {
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -109,8 +117,8 @@ async fn run_status(paths: &VaultyPaths, json_output: bool) -> anyhow::Result<()
             }
             Ok(())
         }
-        Ok(IpcResponse::Error { code, message }) => Err(anyhow::anyhow!("{code}: {message}")),
-        Err(_) => {
+        Ok(Ok(IpcResponse::Error { code, message })) => Err(anyhow::anyhow!("{code}: {message}")),
+        Ok(Err(_)) => {
             if json_output {
                 println!("{}", serde_json::json!({ "running": false }));
             } else {
@@ -118,5 +126,8 @@ async fn run_status(paths: &VaultyPaths, json_output: bool) -> anyhow::Result<()
             }
             Ok(())
         }
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out waiting for Vaulty daemon at `{endpoint}`"
+        )),
     }
 }

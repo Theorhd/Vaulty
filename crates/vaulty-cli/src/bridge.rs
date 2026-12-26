@@ -6,10 +6,12 @@ use anyhow::Context;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use vaulty_core::ipc::{IpcRequest, IpcResponse};
 use vaulty_core::paths::VaultyPaths;
+use zeroize::Zeroizing;
 
 use crate::ipc_transport::{read_ndjson_line, BridgeInit, IpcClient, IpcStream};
 
 const DAEMON_SPAWN_TIMEOUT: Duration = Duration::from_secs(3);
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const BACKOFF_MS: [u64; 3] = [10, 20, 40];
 const MAX_BACKOFF_MS: u64 = 50;
 
@@ -27,7 +29,7 @@ pub async fn ensure_daemon_running_with(
     args: &[&str],
 ) -> anyhow::Result<()> {
     let endpoint = paths.ipc_endpoint();
-    if is_daemon_alive(&endpoint).await {
+    if is_daemon_alive(&endpoint, PING_TIMEOUT).await {
         return Ok(());
     }
 
@@ -63,13 +65,16 @@ pub async fn ensure_daemon_running_with(
     let mut attempt = 0usize;
 
     loop {
-        if is_daemon_alive(&endpoint).await {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if is_daemon_alive(&endpoint, remaining.min(PING_TIMEOUT)).await {
             return Ok(());
         }
 
         if let Ok(Some(status)) = child.try_wait() {
             // Re-check Ping in case a concurrent bridge won the bind race and our child exited.
-            if is_daemon_alive(&endpoint).await {
+            let recheck_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if is_daemon_alive(&endpoint, recheck_remaining.min(PING_TIMEOUT)).await {
                 return Ok(());
             }
             return Err(anyhow::anyhow!(
@@ -87,15 +92,18 @@ pub async fn ensure_daemon_running_with(
 
         let delay_ms = BACKOFF_MS.get(attempt).copied().unwrap_or(MAX_BACKOFF_MS);
         attempt += 1;
-        let remaining = deadline.saturating_duration_since(now);
-        tokio::time::sleep(Duration::from_millis(delay_ms).min(remaining)).await;
+        let sleep_remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(Duration::from_millis(delay_ms).min(sleep_remaining)).await;
     }
 }
 
-async fn is_daemon_alive(endpoint: &str) -> bool {
+async fn is_daemon_alive(endpoint: &str, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        return false;
+    }
     matches!(
-        IpcClient::request(endpoint, &IpcRequest::Ping).await,
-        Ok(IpcResponse::Ok { .. })
+        tokio::time::timeout(timeout, IpcClient::request(endpoint, &IpcRequest::Ping)).await,
+        Ok(Ok(IpcResponse::Ok { .. }))
     )
 }
 
@@ -132,10 +140,12 @@ where
     let (ipc_read, mut ipc_write) = tokio::io::split(stream);
     let mut ipc_reader = BufReader::new(ipc_read);
     let mut stdin_reader = BufReader::new(stdin);
+    let mut stdin_line_buf = Zeroizing::new(Vec::new());
+    let mut ipc_line_buf = Zeroizing::new(Vec::new());
 
     loop {
         tokio::select! {
-            stdin_line = read_ndjson_line(&mut stdin_reader) => {
+            stdin_line = read_ndjson_line(&mut stdin_reader, &mut stdin_line_buf) => {
                 match stdin_line {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {
@@ -155,7 +165,7 @@ where
                     }
                 }
             }
-            ipc_line = read_ndjson_line(&mut ipc_reader) => {
+            ipc_line = read_ndjson_line(&mut ipc_reader, &mut ipc_line_buf) => {
                 match ipc_line {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {

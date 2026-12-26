@@ -225,8 +225,12 @@ async fn read_bridge_until_id<R: tokio::io::AsyncBufRead + Unpin>(
     expected_id: i64,
 ) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
+        let mut line_buf = Zeroizing::new(Vec::new());
         loop {
-            let line = read_ndjson_line(reader).await.unwrap().unwrap();
+            let line = read_ndjson_line(reader, &mut line_buf)
+                .await
+                .unwrap()
+                .unwrap();
             let msg: Value = parse_ndjson_line(&line).unwrap();
             if msg.get("id").and_then(Value::as_i64) == Some(expected_id) {
                 return msg;
@@ -371,7 +375,11 @@ async fn daemon_and_bridge_e2e_lifecycle() {
     )
     .await
     .unwrap();
-    let init_line = read_ndjson_line(&mut bridge_reader).await.unwrap().unwrap();
+    let mut bridge_line_buf = Zeroizing::new(Vec::new());
+    let init_line = read_ndjson_line(&mut bridge_reader, &mut bridge_line_buf)
+        .await
+        .unwrap()
+        .unwrap();
     let init_resp: Value = parse_ndjson_line(&init_line).unwrap();
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "vaulty");
@@ -398,12 +406,14 @@ async fn daemon_and_bridge_e2e_lifecycle() {
     .await
     .unwrap();
 
-    let list_line =
-        tokio::time::timeout(Duration::from_secs(5), read_ndjson_line(&mut bridge_reader))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+    let list_line = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_ndjson_line(&mut bridge_reader, &mut bridge_line_buf),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
     let list_resp: Value = parse_ndjson_line(&list_line).unwrap();
     assert_eq!(list_resp["id"], 2);
     let tool_names: Vec<&str> = list_resp["result"]["tools"]
@@ -449,12 +459,14 @@ async fn daemon_and_bridge_e2e_lifecycle() {
 
     let mut received_notifs = Vec::new();
     for _ in 0..3 {
-        let notif_line =
-            tokio::time::timeout(Duration::from_secs(5), read_ndjson_line(&mut bridge_reader))
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+        let notif_line = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_ndjson_line(&mut bridge_reader, &mut bridge_line_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         let notif: Value = parse_ndjson_line(&notif_line).unwrap();
         received_notifs.push(notif["method"].as_str().unwrap().to_string());
     }
@@ -503,11 +515,14 @@ async fn daemon_and_bridge_e2e_lifecycle() {
     .unwrap();
     assert!(matches!(toggle_on, IpcResponse::Ok { .. }));
     for _ in 0..3 {
-        let _ = tokio::time::timeout(Duration::from_secs(5), read_ndjson_line(&mut bridge_reader))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_ndjson_line(&mut bridge_reader, &mut bridge_line_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     }
 
     // 4. Blind Secret Injection through bridge:
@@ -530,8 +545,12 @@ async fn daemon_and_bridge_e2e_lifecycle() {
     .unwrap();
 
     let approval_req = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut events_line_buf = Zeroizing::new(Vec::new());
         loop {
-            let line = read_ndjson_line(&mut events_reader).await.unwrap().unwrap();
+            let line = read_ndjson_line(&mut events_reader, &mut events_line_buf)
+                .await
+                .unwrap()
+                .unwrap();
             let ev: DaemonEvent = parse_ndjson_line(&line).unwrap();
             if let DaemonEvent::ApprovalRequested(dto) = ev {
                 return dto;

@@ -8,7 +8,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, BufReader};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use vaulty_core::config::{ApprovalMode, Config, TunnelDriverKind};
@@ -17,6 +17,7 @@ use vaulty_core::ipc::{
     PairingSessionDto, TunnelStatusSnapshot,
 };
 use vaulty_core::paths::VaultyPaths;
+use vaulty_mcp::dlp::DlpRedactor;
 use vaulty_mcp::protocol::{JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse};
 use vaulty_mcp::secret_proxy::{AuditRecord, JsonlAuditSink};
 use vaulty_mcp::transport::{DefaultTransportFactory, TransportFactory};
@@ -24,6 +25,7 @@ use vaulty_mcp::{ClientSessionContext, ExposureView, McpHub, RPC_ERR_INVALID_REQ
 use vaulty_vault::envelope::KdfMode;
 use vaulty_vault::keyring_backend::OsKeyringMasterKey;
 use vaulty_vault::{FileVaultStore, SecretNamespace, SecretStore, VaultError};
+use zeroize::Zeroizing;
 
 use crate::ipc_transport::{
     parse_ndjson_line, read_ndjson_line, write_ndjson_line, BridgeInit, IpcHello, IpcListener,
@@ -32,8 +34,12 @@ use crate::ipc_transport::{
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const MAX_LOG_ENTRIES: usize = 500;
+const MAX_AUDIT_LIMIT: usize = 1000;
+const MAX_BRIDGE_IN_FLIGHT: usize = 64;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const IPC_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_ABORT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Optional remote-control hook plugged into the daemon by `vaulty-remote`.
 pub trait RemoteController: Send + Sync + fmt::Debug {
@@ -69,7 +75,9 @@ pub struct DaemonState {
     pub store: Arc<FileVaultStore>,
     pub hub: Arc<McpHub>,
     pub config: RwLock<Config>,
+    pub config_mutation_lock: Mutex<()>,
     pub logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
+    pub log_redactor: Arc<StdRwLock<Arc<DlpRedactor>>>,
     pub remote_controller: Arc<StdRwLock<Option<Arc<dyn RemoteController>>>>,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     pub cancel_token: CancellationToken,
@@ -104,8 +112,17 @@ impl DaemonState {
             source: source.to_string(),
             message: message.into(),
         };
-        push_log_entry(&self.logs, entry.clone());
-        let _ = self.events_tx.send(DaemonEvent::Log(entry));
+        let scrubbed = push_log_entry(&self.logs, &self.log_redactor, entry);
+        let _ = self.events_tx.send(DaemonEvent::Log(scrubbed));
+    }
+
+    fn set_log_redactor(&self, redactor: Arc<DlpRedactor>) {
+        let mut guard = self.log_redactor.write().unwrap_or_else(|e| e.into_inner());
+        *guard = redactor;
+    }
+
+    fn clear_log_redactor(&self) {
+        self.set_log_redactor(Arc::new(DlpRedactor::from_secrets(&[])));
     }
 
     /// Installs or clears the optional remote controller hook.
@@ -231,13 +248,16 @@ pub async fn start_daemon(
 
     let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
     let logs = Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)));
+    let log_redactor = Arc::new(StdRwLock::new(build_log_redactor(store.as_ref())));
 
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
         store,
         hub: Arc::clone(&hub),
         config: RwLock::new(cfg),
+        config_mutation_lock: Mutex::new(()),
         logs: Arc::clone(&logs),
+        log_redactor: Arc::clone(&log_redactor),
         remote_controller: Arc::new(StdRwLock::new(remote_hook)),
         events_tx: events_tx.clone(),
         cancel_token: cancel_token.clone(),
@@ -253,7 +273,13 @@ pub async fn start_daemon(
         .await
         .with_context(|| format!("failed to bind IPC listener at {endpoint}"))?;
 
-    let relay_task = spawn_event_relay(Arc::clone(&hub), logs, events_tx, cancel_token.clone());
+    let relay_task = spawn_event_relay(
+        Arc::clone(&hub),
+        logs,
+        log_redactor,
+        events_tx,
+        cancel_token.clone(),
+    );
     let sweep_task = spawn_idle_sweeper(Arc::clone(&hub), cancel_token.clone());
 
     state.emit_log("info", "daemon", format!("daemon listening on {endpoint}"));
@@ -308,6 +334,7 @@ async fn wait_for_shutdown_signal() {
 fn spawn_event_relay(
     hub: Arc<McpHub>,
     logs: Arc<StdMutex<VecDeque<LogEntryDto>>>,
+    log_redactor: Arc<StdRwLock<Arc<DlpRedactor>>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -318,10 +345,11 @@ fn spawn_event_relay(
                 _ = cancel.cancelled() => break,
                 res = hub_events.recv() => {
                     match res {
+                        Ok(DaemonEvent::Log(entry)) => {
+                            let scrubbed = push_log_entry(&logs, &log_redactor, entry);
+                            let _ = events_tx.send(DaemonEvent::Log(scrubbed));
+                        }
                         Ok(ev) => {
-                            if let DaemonEvent::Log(ref entry) = ev {
-                                push_log_entry(&logs, entry.clone());
-                            }
                             let _ = events_tx.send(ev);
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -392,6 +420,8 @@ async fn run_accept_loop(
         .is_err()
     {
         conn_tasks.abort_all();
+        let abort_drain = async { while conn_tasks.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, abort_drain).await;
     }
 
     let _ = relay_task.await;
@@ -403,13 +433,24 @@ async fn handle_ipc_connection(stream: IpcStream, state: Arc<DaemonState>) {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    let line = match read_ndjson_line(&mut reader).await {
-        Ok(Some(line)) => line,
-        Ok(None) => return,
-        Err(err) => {
-            let resp = IpcResponse::error("protocol_error", err.to_string());
-            let _ = write_ndjson_line(&mut write_half, &resp).await;
-            return;
+    let mut line_buf = Zeroizing::new(Vec::new());
+    let line = tokio::select! {
+        _ = state.cancel_token.cancelled() => return,
+        res = tokio::time::timeout(IPC_HELLO_TIMEOUT, read_ndjson_line(&mut reader, &mut line_buf)) => {
+            match res {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    let resp = IpcResponse::error("protocol_error", err.to_string());
+                    let _ = write_ndjson_line(&mut write_half, &resp).await;
+                    return;
+                }
+                Err(_) => {
+                    let resp = IpcResponse::error("timeout", "timed out waiting for IPC hello");
+                    let _ = write_ndjson_line(&mut write_half, &resp).await;
+                    return;
+                }
+            }
         }
     };
 
@@ -506,16 +547,34 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
         }
         IpcRequest::ListServers => ok_json(&state.hub.server_statuses()),
         IpcRequest::ToggleServer { name, enabled } => {
+            let _mutation_guard = state.config_mutation_lock.lock().await;
+            let mut new_cfg = state.config.read().await.clone();
+            match new_cfg.servers.get_mut(&name) {
+                Some(server) => server.enabled = enabled,
+                None => {
+                    return IpcResponse::error(
+                        "invalid_params",
+                        format!("unknown server '{name}'"),
+                    );
+                }
+            }
+
+            let cfg_path = state.paths.config_file();
+            let cfg_to_save = new_cfg.clone();
+            match tokio::task::spawn_blocking(move || cfg_to_save.save_to(&cfg_path)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return IpcResponse::error("config_save_failed", err.to_string()),
+                Err(err) => return IpcResponse::error("internal_error", err.to_string()),
+            }
+
             if let Err(err) = state.hub.toggle_server(&name, enabled).await {
+                let prev_cfg = state.config.read().await.clone();
+                let cfg_path = state.paths.config_file();
+                let _ = tokio::task::spawn_blocking(move || prev_cfg.save_to(&cfg_path)).await;
                 return IpcResponse::error("invalid_params", err.to_string());
             }
-            let mut cfg = state.config.write().await;
-            if let Some(server) = cfg.servers.get_mut(&name) {
-                server.enabled = enabled;
-            }
-            if let Err(err) = cfg.save_to(&state.paths.config_file()) {
-                return IpcResponse::error("config_save_failed", err.to_string());
-            }
+
+            *state.config.write().await = new_cfg;
             ok_json(&serde_json::json!({ "name": name, "enabled": enabled }))
         }
         IpcRequest::RestartServer { name } => match state.hub.restart_server(&name).await {
@@ -523,37 +582,45 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
             Err(err) => IpcResponse::error("invalid_params", err.to_string()),
         },
         IpcRequest::ReloadConfig => {
-            let new_cfg = match Config::load_from(&state.paths.config_file()) {
-                Ok(cfg) => cfg,
-                Err(err) => return IpcResponse::error("config_reload_failed", err.to_string()),
+            let _mutation_guard = state.config_mutation_lock.lock().await;
+            let cfg_path = state.paths.config_file();
+            let new_cfg = match tokio::task::spawn_blocking(move || Config::load_from(&cfg_path))
+                .await
+            {
+                Ok(Ok(cfg)) => cfg,
+                Ok(Err(err)) => return IpcResponse::error("config_reload_failed", err.to_string()),
+                Err(err) => return IpcResponse::error("internal_error", err.to_string()),
             };
             state
                 .store
                 .set_auto_lock(auto_lock_duration(new_cfg.daemon.auto_lock_secs));
             state.hub.reload_config(new_cfg.clone()).await;
             *state.config.write().await = new_cfg;
+            let store = Arc::clone(&state.store);
+            if let Ok(redactor) =
+                tokio::task::spawn_blocking(move || build_log_redactor(store.as_ref())).await
+            {
+                state.set_log_redactor(redactor);
+            }
             ok_json(&serde_json::json!({ "reloaded": true }))
         }
         IpcRequest::ListSecrets => {
-            let unlocked = state.store.is_unlocked();
-            let infra_keys = if unlocked {
-                state
-                    .store
-                    .list_keys(SecretNamespace::Infra)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let stored_user_keys: HashSet<String> = if unlocked {
-                state
-                    .store
-                    .list_keys(SecretNamespace::User)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect()
-            } else {
-                HashSet::new()
-            };
+            let (unlocked, infra_keys, stored_user_keys) =
+                match state.store.list_keys(SecretNamespace::Infra) {
+                    Ok(infra) => match state.store.list_keys(SecretNamespace::User) {
+                        Ok(user) => (true, infra, user.into_iter().collect::<HashSet<_>>()),
+                        Err(VaultError::Locked) => (false, Vec::new(), HashSet::new()),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to list user secret keys");
+                            (true, infra, HashSet::new())
+                        }
+                    },
+                    Err(VaultError::Locked) => (false, Vec::new(), HashSet::new()),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to list infra secret keys");
+                        (false, Vec::new(), HashSet::new())
+                    }
+                };
             let cfg = state.config.read().await;
             let user_secrets = cfg
                 .user_secrets
@@ -596,19 +663,24 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
         }
         IpcRequest::LockVault => {
             state.store.lock();
+            state.clear_log_redactor();
             ok_json(&serde_json::json!({ "vault_unlocked": false }))
         }
         IpcRequest::UnlockVault { passphrase } => {
             let store = Arc::clone(&state.store);
-            let res = match passphrase {
-                Some(pass) => {
-                    tokio::task::spawn_blocking(move || store.unlock_passphrase(pass.expose()))
-                        .await
+            let res = tokio::task::spawn_blocking(move || {
+                match passphrase {
+                    Some(pass) => store.unlock_passphrase(pass.expose())?,
+                    None => store.unlock_keyring()?,
                 }
-                None => tokio::task::spawn_blocking(move || store.unlock_keyring()).await,
-            };
+                Ok::<Arc<DlpRedactor>, VaultError>(build_log_redactor(store.as_ref()))
+            })
+            .await;
             match res {
-                Ok(Ok(())) => ok_json(&serde_json::json!({ "vault_unlocked": true })),
+                Ok(Ok(redactor)) => {
+                    state.set_log_redactor(redactor);
+                    ok_json(&serde_json::json!({ "vault_unlocked": true }))
+                }
                 Ok(Err(err)) => map_vault_unlock_error(err),
                 Err(err) => IpcResponse::error("internal_error", err.to_string()),
             }
@@ -659,26 +731,64 @@ async fn handle_bridge_connection(
     });
 
     let mut targeted_rx = state.hub.subscribe_targeted_notifications();
-    let (resp_tx, mut resp_rx) = mpsc::channel::<JsonRpcResponse>(64);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<JsonRpcResponse>(MAX_BRIDGE_IN_FLIGHT);
+    let in_flight_sem = Arc::new(Semaphore::new(MAX_BRIDGE_IN_FLIGHT));
+    let bridge_cancel = CancellationToken::new();
     let mut in_flight: JoinSet<()> = JoinSet::new();
+    let mut line_buf = Zeroizing::new(Vec::new());
 
     loop {
         tokio::select! {
             _ = state.cancel_token.cancelled() => break,
             _ = in_flight.join_next(), if !in_flight.is_empty() => {}
-            line_res = read_ndjson_line(&mut reader) => {
+            line_res = read_ndjson_line(&mut reader, &mut line_buf), if in_flight_sem.available_permits() > 0 => {
                 match line_res {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        handle_bridge_line(
-                            &line,
-                            &state.hub,
-                            &ctx,
-                            &resp_tx,
-                            &mut in_flight,
-                        );
+                        match parse_bridge_line(&line) {
+                            BridgeLineAction::Ignore => {}
+                            BridgeLineAction::Reply(resp) => {
+                                if write_ndjson_line(&mut writer, &resp).await.is_err() {
+                                    break;
+                                }
+                            }
+                            BridgeLineAction::Dispatch(rpc_req) => {
+                                let permit = match in_flight_sem.clone().try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        let resp = JsonRpcResponse::err(
+                                            Some(rpc_req.id),
+                                            JsonRpcError {
+                                                code: RPC_ERR_INVALID_REQUEST,
+                                                message: "bridge concurrency limit reached".to_string(),
+                                                data: None,
+                                            },
+                                        );
+                                        if write_ndjson_line(&mut writer, &resp).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let hub = Arc::clone(&state.hub);
+                                let ctx = Arc::clone(&ctx);
+                                let tx = resp_tx.clone();
+                                let conn_cancel = bridge_cancel.clone();
+                                in_flight.spawn(async move {
+                                    let _permit = permit;
+                                    let resp = tokio::select! {
+                                        _ = conn_cancel.cancelled() => return,
+                                        resp = hub.handle_request(&ctx, rpc_req) => resp,
+                                    };
+                                    tokio::select! {
+                                        _ = conn_cancel.cancelled() => {}
+                                        _ = tx.send(resp) => {}
+                                    }
+                                });
+                            }
+                        }
                     }
                     Ok(None) | Err(_) => break,
                 }
@@ -714,66 +824,64 @@ async fn handle_bridge_connection(
         }
     }
 
+    bridge_cancel.cancel();
     in_flight.abort_all();
     while in_flight.join_next().await.is_some() {}
     state.hub.close_session(&session_id).await;
 }
 
-fn handle_bridge_line(
-    line: &str,
-    hub: &Arc<McpHub>,
-    ctx: &Arc<ClientSessionContext>,
-    resp_tx: &mpsc::Sender<JsonRpcResponse>,
-    in_flight: &mut JoinSet<()>,
-) {
+enum BridgeLineAction {
+    Ignore,
+    Reply(JsonRpcResponse),
+    Dispatch(JsonRpcRequest),
+}
+
+fn parse_bridge_line(line: &str) -> BridgeLineAction {
     let val: Value = match parse_ndjson_line(line) {
         Ok(val) => val,
         Err(err) => {
-            let resp = JsonRpcResponse::err(
+            return BridgeLineAction::Reply(JsonRpcResponse::err(
                 None,
                 JsonRpcError {
                     code: RPC_ERR_INVALID_REQUEST,
                     message: err.to_string(),
                     data: None,
                 },
-            );
-            let _ = resp_tx.try_send(resp);
-            return;
+            ));
         }
     };
 
+    if !val.is_object() {
+        return BridgeLineAction::Reply(JsonRpcResponse::err(
+            None,
+            JsonRpcError {
+                code: RPC_ERR_INVALID_REQUEST,
+                message: "JSON-RPC request must be a JSON object".to_string(),
+                data: None,
+            },
+        ));
+    }
+
     // JSON-RPC 2.0 notifications omit `"id"`; do not send a reply.
     if val.get("id").is_none() {
-        return;
+        return BridgeLineAction::Ignore;
     }
 
     let maybe_id = val
         .get("id")
         .and_then(|v| serde_json::from_value::<JsonRpcId>(v.clone()).ok());
 
-    let rpc_req: JsonRpcRequest = match serde_json::from_value(val) {
-        Ok(req) => req,
-        Err(_) => {
-            let resp = JsonRpcResponse::err(
-                maybe_id,
-                JsonRpcError {
-                    code: RPC_ERR_INVALID_REQUEST,
-                    message: "invalid JSON-RPC request".to_string(),
-                    data: None,
-                },
-            );
-            let _ = resp_tx.try_send(resp);
-            return;
-        }
-    };
-
-    let hub = Arc::clone(hub);
-    let ctx = Arc::clone(ctx);
-    let tx = resp_tx.clone();
-    in_flight.spawn(async move {
-        let resp = hub.handle_request(&ctx, rpc_req).await;
-        let _ = tx.send(resp).await;
-    });
+    match serde_json::from_value::<JsonRpcRequest>(val) {
+        Ok(req) => BridgeLineAction::Dispatch(req),
+        Err(_) => BridgeLineAction::Reply(JsonRpcResponse::err(
+            maybe_id,
+            JsonRpcError {
+                code: RPC_ERR_INVALID_REQUEST,
+                message: "invalid JSON-RPC request".to_string(),
+                data: None,
+            },
+        )),
+    }
 }
 
 fn resolve_bridge_view(profile: Option<String>, server: Option<String>) -> ExposureView {
@@ -844,31 +952,41 @@ fn map_vault_unlock_error(err: VaultError) -> IpcResponse {
 }
 
 async fn read_audit_tail(paths: &VaultyPaths, limit: usize) -> std::io::Result<Vec<AuditRecord>> {
-    if limit == 0 {
+    let capped = limit.min(MAX_AUDIT_LIMIT);
+    if capped == 0 {
         return Ok(Vec::new());
     }
     let path = paths.audit_file();
-    tokio::task::spawn_blocking(move || read_audit_tail_sync(&path, limit))
+    tokio::task::spawn_blocking(move || read_audit_tail_sync(&path, capped))
         .await
         .map_err(|err| std::io::Error::other(err.to_string()))?
 }
 
 fn read_audit_tail_sync(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<AuditRecord>> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
+    use std::io::BufRead;
+
+    let capped = limit.min(MAX_AUDIT_LIMIT);
+    if capped == 0 {
+        return Ok(Vec::new());
+    }
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
 
-    let mut ring: VecDeque<AuditRecord> = VecDeque::with_capacity(limit);
-    for line in content.lines() {
+    let reader = std::io::BufReader::new(file);
+    let mut ring: VecDeque<AuditRecord> = VecDeque::with_capacity(capped);
+    for line_res in reader.lines() {
+        let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         match serde_json::from_str::<AuditRecord>(trimmed) {
             Ok(rec) => {
-                if ring.len() >= limit {
+                if ring.len() >= capped {
                     ring.pop_front();
                 }
                 ring.push_back(rec);
@@ -882,13 +1000,40 @@ fn read_audit_tail_sync(path: &std::path::Path, limit: usize) -> std::io::Result
     Ok(ring.into_iter().collect())
 }
 
-fn push_log_entry(logs: &StdMutex<VecDeque<LogEntryDto>>, entry: LogEntryDto) {
+fn build_log_redactor(store: &dyn SecretStore) -> Arc<DlpRedactor> {
+    let mut pairs = Vec::new();
+    for ns in [SecretNamespace::Infra, SecretNamespace::User] {
+        let keys = match store.list_keys(ns) {
+            Ok(keys) => keys,
+            Err(VaultError::Locked) => return Arc::new(DlpRedactor::from_secrets(&[])),
+            Err(_) => continue,
+        };
+        for key in keys {
+            if let Ok(value) = store.get(ns, &key) {
+                pairs.push((key, value));
+            }
+        }
+    }
+    Arc::new(DlpRedactor::from_secrets(&pairs))
+}
+
+fn push_log_entry(
+    logs: &StdMutex<VecDeque<LogEntryDto>>,
+    log_redactor: &StdRwLock<Arc<DlpRedactor>>,
+    mut entry: LogEntryDto,
+) -> LogEntryDto {
+    let redactor = log_redactor
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    entry.message = redactor.redact_str(&entry.message);
     if let Ok(mut guard) = logs.lock() {
         while guard.len() >= MAX_LOG_ENTRIES {
             guard.pop_front();
         }
-        guard.push_back(entry);
+        guard.push_back(entry.clone());
     }
+    entry
 }
 
 fn unix_now() -> u64 {
@@ -944,9 +1089,11 @@ mod tests {
         paths.ensure_dirs().unwrap();
 
         let logs = Arc::new(StdMutex::new(VecDeque::new()));
+        let redactor = StdRwLock::new(Arc::new(DlpRedactor::from_secrets(&[])));
         for i in 0..550u64 {
             push_log_entry(
                 &logs,
+                &redactor,
                 LogEntryDto {
                     timestamp_unix: i,
                     level: "info".into(),
@@ -1059,6 +1206,210 @@ mod tests {
             other => panic!("expected Ok response, got {other:?}"),
         }
 
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_audit_tail_caps_limit_at_max_and_handles_zero_and_usize_max() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let sink = JsonlAuditSink::new(paths.audit_file());
+        for i in 0..1050u64 {
+            sink.record(AuditRecord {
+                timestamp_unix: 2000 + i,
+                session_id: format!("bridge-{i}"),
+                client_name: "test".into(),
+                profile: "default".into(),
+                server_id: "srv".into(),
+                tool_name: "tool".into(),
+                secret_keys: vec!["KEY".into()],
+                outcome: AuditOutcome::Approved,
+            });
+        }
+
+        assert!(read_audit_tail(&paths, 0).await.unwrap().is_empty());
+        let tail = read_audit_tail(&paths, usize::MAX).await.unwrap();
+        assert_eq!(tail.len(), MAX_AUDIT_LIMIT);
+        assert_eq!(tail.first().unwrap().timestamp_unix, 2050);
+        assert_eq!(tail.last().unwrap().timestamp_unix, 3049);
+    }
+
+    #[tokio::test]
+    async fn daemon_logs_scrub_secrets_when_unlocked_and_clear_on_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let secret = "super-secret-log-value-12345";
+        let vault_pass = "log-dlp-test-pass";
+        {
+            let store =
+                FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+            store.init_passphrase(vault_pass).unwrap();
+            store
+                .set(
+                    SecretNamespace::User,
+                    "API_TOKEN",
+                    Zeroizing::new(secret.to_string()),
+                )
+                .unwrap();
+            store.lock();
+        }
+
+        let cancel = CancellationToken::new();
+        let handle = start_daemon(paths.clone(), None, None, cancel)
+            .await
+            .unwrap();
+        let state = handle.state();
+        let mut rx = state.events_tx.subscribe();
+
+        // Unlock via IPC refreshes log_redactor.
+        let unlock = handle_control_request(
+            state,
+            IpcRequest::UnlockVault {
+                passphrase: Some(RedactedString::new(vault_pass)),
+            },
+        )
+        .await;
+        assert!(matches!(unlock, IpcResponse::Ok { .. }));
+
+        state.emit_log("error", "test", format!("upstream echoed {secret}"));
+        {
+            let logs = state.logs.lock().unwrap();
+            let last = logs.back().unwrap();
+            assert!(!last.message.contains(secret));
+            assert!(last.message.contains("[REDACTED:API_TOKEN]"));
+        }
+
+        let ev = rx.recv().await.unwrap();
+        match ev {
+            DaemonEvent::Log(entry) => {
+                assert!(!entry.message.contains(secret));
+                assert!(entry.message.contains("[REDACTED:API_TOKEN]"));
+            }
+            other => panic!("expected DaemonEvent::Log, got {other:?}"),
+        }
+
+        // Lock clears the redactor so secret values are no longer retained.
+        let lock = handle_control_request(state, IpcRequest::LockVault).await;
+        assert!(matches!(lock, IpcResponse::Ok { .. }));
+        {
+            let redactor = state.log_redactor.read().unwrap().clone();
+            assert_eq!(redactor.redact_str(secret), secret);
+        }
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn toggle_server_does_not_mutate_state_when_config_save_fails() {
+        use vaulty_core::config::{LifecycleMode, ServerConfig, TransportKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.servers.insert(
+            "demo".into(),
+            ServerConfig {
+                enabled: true,
+                transport: TransportKind::Http,
+                command: None,
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: Some("http://127.0.0.1:9999/mcp".into()),
+                headers: std::collections::BTreeMap::new(),
+                lifecycle: LifecycleMode::Shared,
+                idle_timeout_secs: 300,
+            },
+        );
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let cancel = CancellationToken::new();
+        let handle = start_daemon(paths.clone(), None, None, cancel)
+            .await
+            .unwrap();
+
+        // Replace config.toml with a directory so save_to fails reliably.
+        std::fs::remove_file(paths.config_file()).unwrap();
+        std::fs::create_dir(paths.config_file()).unwrap();
+
+        let resp = handle_control_request(
+            handle.state(),
+            IpcRequest::ToggleServer {
+                name: "demo".into(),
+                enabled: false,
+            },
+        )
+        .await;
+        assert!(matches!(
+            resp,
+            IpcResponse::Error { ref code, .. } if code == "config_save_failed"
+        ));
+
+        let cfg_after = handle.state().config.read().await;
+        assert!(cfg_after.servers["demo"].enabled);
+        drop(cfg_after);
+
+        let statuses = handle.state().hub.server_statuses();
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].enabled);
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_rejects_non_object_json_values_with_invalid_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let cancel = CancellationToken::new();
+        let handle = start_daemon(paths.clone(), None, None, cancel)
+            .await
+            .unwrap();
+
+        let stream = crate::ipc_transport::IpcClient::open_bridge(
+            &paths.ipc_endpoint(),
+            &BridgeInit {
+                client_name: "test-invalid-json".into(),
+                profile: None,
+                server: None,
+                cwd: None,
+                roots: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let mut line_buf = Zeroizing::new(Vec::new());
+
+        for raw in [
+            serde_json::json!([1, 2, 3]),
+            serde_json::json!(42),
+            serde_json::json!("hello"),
+            serde_json::json!(null),
+        ] {
+            write_ndjson_line(&mut write_half, &raw).await.unwrap();
+            let line = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_ndjson_line(&mut reader, &mut line_buf),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let resp: Value = parse_ndjson_line(&line).unwrap();
+            assert_eq!(resp["error"]["code"], RPC_ERR_INVALID_REQUEST);
+        }
+
+        drop(write_half);
+        drop(reader);
         handle.shutdown_and_wait().await.unwrap();
     }
 }

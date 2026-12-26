@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -139,6 +139,8 @@ pub struct IpcListener {
     #[cfg(unix)]
     socket_path: PathBuf,
     #[cfg(unix)]
+    lock_file: std::fs::File,
+    #[cfg(unix)]
     owns_socket: bool,
     #[cfg(windows)]
     server: tokio::net::windows::named_pipe::NamedPipeServer,
@@ -153,27 +155,73 @@ impl IpcListener {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::fs::{OpenOptions, TryLockError};
+            use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 
             let socket_path = PathBuf::from(endpoint);
             if let Some(parent) = socket_path.parent() {
-                if !parent.as_os_str().is_empty() && !parent.exists() {
-                    create_dir_secure(parent).map_err(map_core_error)?;
-                }
-            }
-
-            if std::fs::symlink_metadata(&socket_path).is_ok() {
-                // Probe existing socket to avoid clobbering a live daemon.
-                match tokio::net::UnixStream::connect(&socket_path).await {
-                    Ok(_) => return Err(IpcError::AlreadyInUse),
-                    Err(_) => {
-                        if let Err(err) = std::fs::remove_file(&socket_path) {
-                            if err.kind() != std::io::ErrorKind::NotFound {
-                                return Err(IpcError::Io(err));
-                            }
+                if !parent.as_os_str().is_empty() {
+                    if !parent.exists() {
+                        create_dir_secure(parent).map_err(map_core_error)?;
+                    } else if let Ok(meta) = std::fs::metadata(parent) {
+                        let mode = meta.permissions().mode() & 0o777;
+                        if mode & 0o077 != 0 {
+                            tracing::warn!(
+                                dir = %parent.display(),
+                                mode = format_args!("{mode:o}"),
+                                "IPC socket parent directory is accessible to group/others"
+                            );
                         }
                     }
                 }
+            }
+
+            let lock_path = socket_lock_path(&socket_path);
+            let lock_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)?;
+            match lock_file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return Err(IpcError::Connect(
+                        "another daemon is already running".into(),
+                    ));
+                }
+                Err(TryLockError::Error(err)) => return Err(IpcError::Io(err)),
+            }
+
+            match std::fs::symlink_metadata(&socket_path) {
+                Ok(meta) => {
+                    if !meta.file_type().is_socket() {
+                        return Err(IpcError::Protocol(format!(
+                            "refusing to remove non-socket file at {}",
+                            socket_path.display()
+                        )));
+                    }
+                    // Probe existing socket to avoid clobbering a live daemon that may not hold the lockfile.
+                    match tokio::net::UnixStream::connect(&socket_path).await {
+                        Ok(_) => return Err(IpcError::AlreadyInUse),
+                        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            if let Err(rm_err) = std::fs::remove_file(&socket_path) {
+                                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                                    return Err(IpcError::Io(rm_err));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            return Err(IpcError::Connect(format!(
+                                "refusing to remove existing socket {} after probe error: {err}",
+                                socket_path.display()
+                            )));
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(IpcError::Io(err)),
             }
 
             let listener = tokio::net::UnixListener::bind(&socket_path)?;
@@ -183,6 +231,7 @@ impl IpcListener {
                 endpoint: endpoint.to_owned(),
                 listener,
                 socket_path,
+                lock_file,
                 owns_socket: true,
             })
         }
@@ -193,6 +242,7 @@ impl IpcListener {
 
             let server = ServerOptions::new()
                 .first_pipe_instance(true)
+                .reject_remote_clients(true)
                 .create(endpoint)
                 .map_err(|err| {
                     if matches!(
@@ -231,7 +281,9 @@ impl IpcListener {
             use tokio::net::windows::named_pipe::ServerOptions;
 
             self.server.connect().await?;
-            let next = ServerOptions::new().create(&self.endpoint)?;
+            let next = ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&self.endpoint)?;
             let connected = std::mem::replace(&mut self.server, next);
             Ok(IpcStream::PipeServer(connected))
         }
@@ -241,10 +293,20 @@ impl IpcListener {
 impl Drop for IpcListener {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if self.owns_socket {
-            let _ = std::fs::remove_file(&self.socket_path);
+        {
+            if self.owns_socket {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+            let _ = self.lock_file.unlock();
         }
     }
+}
+
+#[cfg(unix)]
+fn socket_lock_path(socket_path: &Path) -> PathBuf {
+    let mut lock = socket_path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
 }
 
 #[cfg(unix)]
@@ -272,15 +334,17 @@ pub fn parse_ndjson_line<T: DeserializeOwned>(line: &str) -> Result<T, IpcError>
 }
 
 /// Reads a single `\n`-delimited NDJSON line up to [`MAX_NDJSON_LINE_BYTES`].
+///
+/// This function is cancel-safe when callers preserve `line_buf` across calls: any bytes
+/// already consumed from `reader` stay in `line_buf` if the future is cancelled mid-line.
 pub async fn read_ndjson_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-) -> Result<Option<String>, IpcError> {
-    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
-
+    line_buf: &mut Zeroizing<Vec<u8>>,
+) -> Result<Option<Zeroizing<String>>, IpcError> {
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
-            if buf.is_empty() {
+            if line_buf.is_empty() {
                 return Ok(None);
             }
             break;
@@ -288,36 +352,42 @@ pub async fn read_ndjson_line<R: AsyncBufRead + Unpin>(
 
         if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
             let chunk = &available[..=newline_pos];
-            if buf.len().saturating_add(chunk.len()) > MAX_NDJSON_LINE_BYTES {
+            if line_buf.len().saturating_add(chunk.len()) > MAX_NDJSON_LINE_BYTES {
+                *line_buf = Zeroizing::new(Vec::new());
                 return Err(IpcError::Protocol(format!(
                     "NDJSON line exceeds maximum size of {MAX_NDJSON_LINE_BYTES} bytes"
                 )));
             }
-            buf.extend_from_slice(chunk);
+            line_buf.extend_from_slice(chunk);
             reader.consume(newline_pos + 1);
             break;
         }
 
-        if buf.len().saturating_add(available.len()) > MAX_NDJSON_LINE_BYTES {
+        if line_buf.len().saturating_add(available.len()) > MAX_NDJSON_LINE_BYTES {
+            *line_buf = Zeroizing::new(Vec::new());
             return Err(IpcError::Protocol(format!(
                 "NDJSON line exceeds maximum size of {MAX_NDJSON_LINE_BYTES} bytes"
             )));
         }
         let len = available.len();
-        buf.extend_from_slice(available);
+        line_buf.extend_from_slice(available);
         reader.consume(len);
     }
 
-    if buf.ends_with(b"\n") {
-        buf.pop();
+    let mut completed = std::mem::take(line_buf);
+    if completed.ends_with(b"\n") {
+        completed.pop();
     }
-    if buf.ends_with(b"\r") {
-        buf.pop();
+    if completed.ends_with(b"\r") {
+        completed.pop();
     }
 
-    let line = std::str::from_utf8(buf.as_slice())
-        .map_err(|_| IpcError::Protocol("NDJSON line is not valid UTF-8".into()))?;
-    Ok(Some(line.to_owned()))
+    let raw_bytes: Vec<u8> = std::mem::take(&mut *completed);
+    let line = String::from_utf8(raw_bytes).map_err(|err| {
+        drop(Zeroizing::new(err.into_bytes()));
+        IpcError::Protocol("NDJSON line is not valid UTF-8".into())
+    })?;
+    Ok(Some(Zeroizing::new(line)))
 }
 
 /// Serializes `msg` into a zeroizing buffer and writes it as a single flushed NDJSON line.
@@ -363,12 +433,18 @@ impl IpcClient {
             use std::time::Duration;
             use tokio::net::windows::named_pipe::ClientOptions;
 
+            const ERROR_FILE_NOT_FOUND: i32 = 2;
             const ERROR_PIPE_BUSY: i32 = 231;
             let mut attempts = 0usize;
             let client = loop {
                 match ClientOptions::new().open(endpoint) {
                     Ok(client) => break client,
-                    Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 20 => {
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(ERROR_PIPE_BUSY) | Some(ERROR_FILE_NOT_FOUND)
+                        ) && attempts < 20 =>
+                    {
                         attempts += 1;
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
@@ -391,7 +467,8 @@ impl IpcClient {
         };
         write_ndjson_line(&mut stream, &hello).await?;
         let mut reader = BufReader::new(stream);
-        let line = read_ndjson_line(&mut reader)
+        let mut line_buf = Zeroizing::new(Vec::new());
+        let line = read_ndjson_line(&mut reader, &mut line_buf)
             .await?
             .ok_or(IpcError::Disconnected)?;
         parse_ndjson_line::<IpcResponse>(&line)
@@ -447,7 +524,11 @@ mod tests {
             let stream = listener.accept().await.unwrap();
             let (read_half, mut write_half) = tokio::io::split(stream);
             let mut reader = BufReader::new(read_half);
-            let line = read_ndjson_line(&mut reader).await.unwrap().unwrap();
+            let mut line_buf = Zeroizing::new(Vec::new());
+            let line = read_ndjson_line(&mut reader, &mut line_buf)
+                .await
+                .unwrap()
+                .unwrap();
             let hello: IpcHello = parse_ndjson_line(&line).unwrap();
             assert_eq!(
                 hello,
@@ -503,7 +584,11 @@ mod tests {
             let stream = listener.accept().await.unwrap();
             let (read_half, mut write_half) = tokio::io::split(stream);
             let mut reader = BufReader::new(read_half);
-            let line = read_ndjson_line(&mut reader).await.unwrap().unwrap();
+            let mut line_buf = Zeroizing::new(Vec::new());
+            let line = read_ndjson_line(&mut reader, &mut line_buf)
+                .await
+                .unwrap()
+                .unwrap();
             let hello: IpcHello = parse_ndjson_line(&line).unwrap();
             assert_eq!(
                 hello,
@@ -517,8 +602,9 @@ mod tests {
         });
 
         let mut reader = IpcClient::subscribe_events(&endpoint).await.unwrap();
+        let mut line_buf = Zeroizing::new(Vec::new());
         let mut received = Vec::new();
-        while let Some(line) = read_ndjson_line(&mut reader).await.unwrap() {
+        while let Some(line) = read_ndjson_line(&mut reader, &mut line_buf).await.unwrap() {
             let ev: DaemonEvent = parse_ndjson_line(&line).unwrap();
             received.push(ev);
         }
@@ -549,8 +635,12 @@ mod tests {
             let stream = listener.accept().await.unwrap();
             let (read_half, mut write_half) = tokio::io::split(stream);
             let mut reader = BufReader::new(read_half);
+            let mut line_buf = Zeroizing::new(Vec::new());
 
-            let hello_line = read_ndjson_line(&mut reader).await.unwrap().unwrap();
+            let hello_line = read_ndjson_line(&mut reader, &mut line_buf)
+                .await
+                .unwrap()
+                .unwrap();
             let hello: IpcHello = parse_ndjson_line(&hello_line).unwrap();
             assert_eq!(
                 hello,
@@ -559,7 +649,10 @@ mod tests {
                 }
             );
 
-            let rpc_req_line = read_ndjson_line(&mut reader).await.unwrap().unwrap();
+            let rpc_req_line = read_ndjson_line(&mut reader, &mut line_buf)
+                .await
+                .unwrap()
+                .unwrap();
             let rpc_req: serde_json::Value = parse_ndjson_line(&rpc_req_line).unwrap();
             assert_eq!(rpc_req["method"], "tools/list");
 
@@ -588,12 +681,19 @@ mod tests {
         });
         write_ndjson_line(&mut write_half, &rpc_req).await.unwrap();
 
-        let resp_line = read_ndjson_line(&mut reader).await.unwrap().unwrap();
+        let mut line_buf = Zeroizing::new(Vec::new());
+        let resp_line = read_ndjson_line(&mut reader, &mut line_buf)
+            .await
+            .unwrap()
+            .unwrap();
         let resp: serde_json::Value = parse_ndjson_line(&resp_line).unwrap();
         assert_eq!(resp["id"], 1);
         assert_eq!(resp["result"]["tools"], serde_json::json!([]));
 
-        let notif_line = read_ndjson_line(&mut reader).await.unwrap().unwrap();
+        let notif_line = read_ndjson_line(&mut reader, &mut line_buf)
+            .await
+            .unwrap()
+            .unwrap();
         let notif: serde_json::Value = parse_ndjson_line(&notif_line).unwrap();
         assert_eq!(notif["method"], "notifications/tools/list_changed");
 
@@ -616,17 +716,28 @@ mod tests {
         assert_eq!(sock_mode, 0o600);
         let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
+        let lock_path = socket_lock_path(&sock_path);
+        let lock_mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(lock_mode, 0o600);
 
         let err = IpcListener::bind(&endpoint).await.unwrap_err();
-        assert!(matches!(err, IpcError::AlreadyInUse));
+        assert!(
+            matches!(err, IpcError::Connect(ref msg) if msg.contains("another daemon is already running")),
+            "expected lock contention Connect error, got {err:?}"
+        );
         assert!(sock_path.exists());
 
         drop(listener);
         assert!(!sock_path.exists());
 
-        // Simulate a crashed daemon leaving behind a stale socket file.
-        let stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        drop(stale);
+        // Live Unix socket without a lockfile must still be rejected without unlinking.
+        let unguarded_live = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let err = IpcListener::bind(&endpoint).await.unwrap_err();
+        assert!(matches!(err, IpcError::AlreadyInUse));
+        assert!(sock_path.exists());
+
+        // Dropping the std listener leaves behind a stale socket file (simulating a crash).
+        drop(unguarded_live);
         assert!(sock_path.exists());
 
         let rebound = IpcListener::bind(&endpoint).await.unwrap();
@@ -636,6 +747,12 @@ mod tests {
 
         drop(rebound);
         assert!(!sock_path.exists());
+
+        // Non-socket regular file must never be removed.
+        std::fs::write(&sock_path, b"not-a-socket").unwrap();
+        let err = IpcListener::bind(&endpoint).await.unwrap_err();
+        assert!(matches!(err, IpcError::Protocol(_)));
+        assert_eq!(std::fs::read(&sock_path).unwrap(), b"not-a-socket");
     }
 
     #[test]
@@ -679,7 +796,64 @@ mod tests {
         let mut oversized = vec![b'x'; MAX_NDJSON_LINE_BYTES + 1];
         oversized.push(b'\n');
         let mut reader = BufReader::new(oversized.as_slice());
-        let err = read_ndjson_line(&mut reader).await.unwrap_err();
+        let mut line_buf = Zeroizing::new(Vec::new());
+        let err = read_ndjson_line(&mut reader, &mut line_buf)
+            .await
+            .unwrap_err();
         assert!(matches!(err, IpcError::Protocol(_)));
+        assert!(line_buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_ndjson_line_is_cancel_safe_mid_line_over_16kib() {
+        let payload = "a".repeat(24 * 1024);
+        let wire = format!("{{\"payload\":\"{payload}\"}}\n");
+        let expected = format!("{{\"payload\":\"{payload}\"}}");
+
+        let (read_half, mut write_half) = tokio::io::duplex(4096);
+        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::channel::<()>(16);
+
+        let writer = tokio::spawn(async move {
+            for chunk in wire.as_bytes().chunks(4096) {
+                write_half.write_all(chunk).await.unwrap();
+                write_half.flush().await.unwrap();
+                let _ = tick_tx.send(()).await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+
+        let mut reader = BufReader::new(read_half);
+        let mut line_buf = Zeroizing::new(Vec::new());
+        let mut cancel_count = 0usize;
+
+        let line = loop {
+            tokio::select! {
+                biased;
+                Some(()) = tick_rx.recv() => {
+                    cancel_count += 1;
+                }
+                res = read_ndjson_line(&mut reader, &mut line_buf) => {
+                    break res.unwrap().unwrap();
+                }
+            }
+        };
+
+        writer.await.unwrap();
+        assert!(cancel_count > 0, "expected select! to cancel read mid-line");
+        assert_eq!(line.len(), expected.len());
+        assert_eq!(line.as_str(), expected);
+        assert!(line_buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_ndjson_line_clears_buffer_on_invalid_utf8() {
+        let invalid = vec![0x66u8, 0x6f, 0x80, 0x6f, b'\n'];
+        let mut reader = BufReader::new(invalid.as_slice());
+        let mut line_buf = Zeroizing::new(Vec::new());
+        let err = read_ndjson_line(&mut reader, &mut line_buf)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Protocol(_)));
+        assert!(line_buf.is_empty());
     }
 }
