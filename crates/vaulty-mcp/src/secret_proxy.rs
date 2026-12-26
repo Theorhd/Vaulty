@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -346,19 +347,41 @@ pub struct ToolCallContext {
     pub upstream_tool: String,
 }
 
-struct ZeroizingJson(Value);
+pub struct ZeroizingJson(Value);
 
 impl ZeroizingJson {
-    fn new(value: Value) -> Self {
+    #[must_use]
+    pub fn new(value: Value) -> Self {
         Self(value)
+    }
+
+    #[must_use]
+    pub fn as_value(&self) -> &Value {
+        &self.0
     }
 
     fn as_mut(&mut self) -> &mut Value {
         &mut self.0
     }
+}
 
-    fn take(&mut self) -> Value {
-        std::mem::replace(&mut self.0, Value::Null)
+impl Deref for ZeroizingJson {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingJson {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for ZeroizingJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<ZeroizingJson>")
     }
 }
 
@@ -391,8 +414,12 @@ fn substitute_placeholders(value: &mut Value, secrets: &[(String, Zeroizing<Stri
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
         Value::String(s) => {
-            if let Some(replaced) = substitute_str(s, secrets) {
-                *s = replaced;
+            if let Some(exact_len) = substituted_len(s, secrets) {
+                let template = std::mem::take(s);
+                s.reserve_exact(exact_len);
+                visit_substitution(&template, secrets, |chunk| {
+                    s.push_str(chunk);
+                });
             }
         }
         Value::Array(items) => {
@@ -405,9 +432,23 @@ fn substitute_placeholders(value: &mut Value, secrets: &[(String, Zeroizing<Stri
             if any_key_has_placeholder {
                 let entries = std::mem::take(map);
                 for (k, mut v) in entries {
-                    let new_k = substitute_str(&k, secrets).unwrap_or(k);
+                    let mut new_k = if let Some(exact_len) = substituted_len(&k, secrets) {
+                        let mut buf = String::with_capacity(exact_len);
+                        visit_substitution(&k, secrets, |chunk| {
+                            buf.push_str(chunk);
+                        });
+                        buf
+                    } else {
+                        k
+                    };
                     substitute_placeholders(&mut v, secrets);
-                    map.insert(new_k, v);
+                    if let Some(slot) = map.get_mut(&new_k) {
+                        zeroize_json_strings(slot);
+                        *slot = v;
+                        new_k.zeroize();
+                    } else {
+                        map.insert(new_k, v);
+                    }
                 }
             } else {
                 for v in map.values_mut() {
@@ -418,12 +459,25 @@ fn substitute_placeholders(value: &mut Value, secrets: &[(String, Zeroizing<Stri
     }
 }
 
-fn substitute_str(input: &str, secrets: &[(String, Zeroizing<String>)]) -> Option<String> {
+fn substituted_len(input: &str, secrets: &[(String, Zeroizing<String>)]) -> Option<usize> {
     if !input.contains(PLACEHOLDER_PREFIX) {
         return None;
     }
+    let mut exact_len = 0usize;
+    let changed = visit_substitution(input, secrets, |chunk| {
+        exact_len = exact_len.saturating_add(chunk.len());
+    });
+    changed.then_some(exact_len)
+}
 
-    let mut out = String::with_capacity(input.len());
+fn visit_substitution<'a, F>(
+    input: &'a str,
+    secrets: &'a [(String, Zeroizing<String>)],
+    mut on_chunk: F,
+) -> bool
+where
+    F: FnMut(&'a str),
+{
     let mut rest = input;
     let mut changed = false;
 
@@ -434,27 +488,36 @@ fn substitute_str(input: &str, secrets: &[(String, Zeroizing<String>)]) -> Optio
         };
         let key = &after_prefix[..end];
         if key.contains('{') {
-            out.push_str(&rest[..start + PLACEHOLDER_PREFIX.len()]);
+            on_chunk(&rest[..start + PLACEHOLDER_PREFIX.len()]);
             rest = after_prefix;
             continue;
         }
         if let Some((_, secret_val)) = secrets.iter().find(|(k, _)| k == key) {
-            out.push_str(&rest[..start]);
-            out.push_str(secret_val.as_str());
+            on_chunk(&rest[..start]);
+            on_chunk(secret_val.as_str());
             changed = true;
             rest = &after_prefix[end + PLACEHOLDER_SUFFIX.len()..];
         } else {
             let advance = start + PLACEHOLDER_PREFIX.len() + end + PLACEHOLDER_SUFFIX.len();
-            out.push_str(&rest[..advance]);
+            on_chunk(&rest[..advance]);
             rest = &rest[advance..];
         }
     }
 
-    if !changed {
-        out.zeroize();
-        return None;
-    }
-    out.push_str(rest);
+    on_chunk(rest);
+    changed
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn substitute_str(
+    input: &str,
+    secrets: &[(String, Zeroizing<String>)],
+) -> Option<Zeroizing<String>> {
+    let exact_len = substituted_len(input, secrets)?;
+    let mut out = Zeroizing::new(String::with_capacity(exact_len));
+    visit_substitution(input, secrets, |chunk| {
+        out.push_str(chunk);
+    });
     Some(out)
 }
 
@@ -554,8 +617,9 @@ impl SecretProxyMiddleware {
 
     /// Executes a tool call through the 4-gate Blind Secret Injection pipeline.
     ///
-    /// Note: `invoke` receives ownership of the substituted `Value` and should
-    /// consume and drop it promptly so injected secrets are not retained in memory.
+    /// `invoke` receives a [`ZeroizingJson`] wrapper owning the substituted
+    /// arguments so secret strings remain protected and are zeroized on drop,
+    /// panic, or future cancellation.
     pub async fn execute_with_blind_injection<F, Fut, T, TFut>(
         &self,
         ctx: &ToolCallContext,
@@ -566,14 +630,14 @@ impl SecretProxyMiddleware {
         invoke: F,
     ) -> Result<Value, McpError>
     where
-        F: FnOnce(Value) -> Fut,
+        F: FnOnce(ZeroizingJson) -> Fut,
         Fut: Future<Output = Result<Value, McpError>>,
         T: FnMut() -> TFut,
         TFut: Future<Output = ()>,
     {
         let keys = extract_placeholders(arguments);
         if keys.is_empty() {
-            return invoke(arguments.clone()).await;
+            return invoke(ZeroizingJson::new(arguments.clone())).await;
         }
 
         // Gate 1: Policy Gate (deny-by-default)
@@ -657,34 +721,47 @@ impl SecretProxyMiddleware {
             let sleep = tokio::time::sleep_until(deadline);
             tokio::pin!(sleep);
 
-            let decision = loop {
+            enum WaitStep {
+                Decision(Result<ApprovalDecision, oneshot::error::RecvError>),
+                TimedOut,
+            }
+
+            let wait_step = loop {
                 tokio::select! {
-                    res = &mut rx => {
-                        match res {
-                            Ok(decision) => {
-                                guard.disarm();
-                                break decision;
-                            }
-                            Err(_) => {
-                                guard.cancel_now();
-                                self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
-                                return Err(McpError::ApprovalDenied(
-                                    "approval request cancelled".into(),
-                                ));
-                            }
+                    biased;
+                    res = &mut rx => break WaitStep::Decision(res),
+                    () = &mut sleep => break WaitStep::TimedOut,
+                    _ = keepalive.tick() => {
+                        let tick_fut = on_wait_tick();
+                        tokio::select! {
+                            biased;
+                            res = &mut rx => break WaitStep::Decision(res),
+                            () = &mut sleep => break WaitStep::TimedOut,
+                            () = tick_fut => {}
                         }
                     }
-                    () = &mut sleep => {
-                        guard.cancel_now();
-                        self.record_audit(ctx, keys, AuditOutcome::TimedOut);
-                        return Err(McpError::ApprovalDenied(format!(
-                            "secret injection approval timed out after {}s",
-                            timeout.as_secs()
-                        )));
-                    }
-                    _ = keepalive.tick() => {
-                        on_wait_tick().await;
-                    }
+                }
+            };
+
+            let decision = match wait_step {
+                WaitStep::Decision(Ok(decision)) => {
+                    guard.disarm();
+                    decision
+                }
+                WaitStep::Decision(Err(_)) => {
+                    guard.cancel_now();
+                    self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
+                    return Err(McpError::ApprovalDenied(
+                        "approval request cancelled".into(),
+                    ));
+                }
+                WaitStep::TimedOut => {
+                    guard.cancel_now();
+                    self.record_audit(ctx, keys, AuditOutcome::TimedOut);
+                    return Err(McpError::ApprovalDenied(format!(
+                        "secret injection approval timed out after {}s",
+                        timeout.as_secs()
+                    )));
                 }
             };
 
@@ -725,11 +802,8 @@ impl SecretProxyMiddleware {
         substitute_placeholders(injected.as_mut(), &secrets);
         drop(secrets);
 
-        let call_future = invoke(injected.take());
-        drop(injected);
-
-        let upstream_result = call_future.await;
         self.record_audit(ctx, keys, AuditOutcome::Approved);
+        let upstream_result = invoke(injected).await;
 
         // Gate 4: Outbound DLP Redaction & Image Stripping
         match upstream_result {
@@ -1356,5 +1430,173 @@ mod tests {
         });
         zeroize_json_strings(&mut obj_val);
         assert!(obj_val.as_object().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stalled_on_wait_tick_does_not_block_approval_or_timeout() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new("4111-stalled-tick".into()),
+            )
+            .unwrap();
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit.clone())
+            .with_timeout_override(Duration::from_millis(80))
+            .with_keepalive_interval(Duration::from_millis(10));
+        let (cfg, profile) = base_config();
+        let ctx = make_ctx("playwright", "fill");
+        let args = json!({"value": "{{vault:CARD_NUM}}"});
+
+        // 1. Stalled on_wait_tick must not block approval resolution
+        let approvals_bg = approvals.clone();
+        let approver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let req = approvals_bg.pending_requests().pop().unwrap();
+            assert!(approvals_bg.resolve(&req.request_id, ApprovalDecision::ApproveOnce));
+        });
+
+        let ok = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                std::future::pending::<()>,
+                |injected| async move {
+                    assert_eq!(injected["value"], json!("4111-stalled-tick"));
+                    Ok(json!({"ok": true}))
+                },
+            )
+            .await
+            .unwrap();
+        approver.await.unwrap();
+        assert_eq!(ok, json!({"ok": true}));
+
+        // 2. Stalled on_wait_tick must not block timeout expiration
+        let err = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                std::future::pending::<()>,
+                |_| async { Ok(json!({})) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+        assert!(approvals.pending_requests().is_empty());
+
+        let records = audit.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].outcome, AuditOutcome::Approved);
+        assert_eq!(records[1].outcome, AuditOutcome::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn cancelling_invoke_future_retains_approved_audit_and_drops_zeroizing_json() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "AUTO_TOKEN",
+                Zeroizing::new("secret-cancel-test".into()),
+            )
+            .unwrap();
+
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals, audit.clone());
+        let (cfg, profile) = base_config();
+
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started_c = started.clone();
+        let dropped_c = dropped.clone();
+
+        let ctx = make_ctx("http", "post");
+        let args = json!({"auth": "{{vault:AUTO_TOKEN}}"});
+        {
+            let fut = mw.execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |injected| async move {
+                    let _flag = DropFlag(dropped_c);
+                    assert_eq!(injected.as_value()["auth"], json!("secret-cancel-test"));
+                    started_c.notify_one();
+                    std::future::pending::<Result<Value, McpError>>().await
+                },
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("invoke should have stayed pending"),
+                _ = started.notified() => {}
+            }
+        }
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "invoke future locals including ZeroizingJson must be dropped on cancellation"
+        );
+        let records = audit.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, AuditOutcome::Approved);
+        assert_eq!(records[0].secret_keys, vec!["AUTO_TOKEN"]);
+    }
+
+    #[test]
+    fn substitute_str_uses_exact_capacity_for_multi_placeholder_expansion() {
+        let secrets = vec![
+            (
+                "A".to_string(),
+                Zeroizing::new("very-long-secret-alpha".to_string()),
+            ),
+            ("B".to_string(), Zeroizing::new("x".to_string())),
+            (
+                "SELF_REF".to_string(),
+                Zeroizing::new("{{vault:B}}".to_string()),
+            ),
+        ];
+
+        let input =
+            "pre-{{vault:A}}--{{vault:B}}--{{vault:A}}--{{vault:UNKNOWN}}--{{vault:SELF_REF}}-post";
+        let out = substitute_str(input, &secrets).unwrap();
+        let expected = "pre-very-long-secret-alpha--x--very-long-secret-alpha--{{vault:UNKNOWN}}--{{vault:B}}-post";
+        assert_eq!(out.as_str(), expected);
+        assert_eq!(out.len(), expected.len());
+        assert_eq!(out.capacity(), out.len());
+
+        assert!(substitute_str("no placeholders", &secrets).is_none());
+        assert!(substitute_str("{{vault:UNKNOWN}}", &secrets).is_none());
+    }
+
+    #[test]
+    fn zeroizing_json_debug_never_leaks_secret_values() {
+        let wrapped = ZeroizingJson::new(json!({
+            "token": "super-secret-value-xyz",
+            "nested": ["another-secret-abc"]
+        }));
+        let dbg = format!("{wrapped:?}");
+        assert_eq!(dbg, "<ZeroizingJson>");
+        assert!(!dbg.contains("super-secret-value-xyz"));
+        assert!(!dbg.contains("another-secret-abc"));
     }
 }
