@@ -449,6 +449,8 @@ pub struct CloudflaredDriver {
     mode: CloudflaredMode,
     binary: PathBuf,
     startup_timeout: Duration,
+    #[cfg(test)]
+    early_exit_check: Duration,
 }
 
 pub(crate) struct CloudflaredCommandSpec {
@@ -473,6 +475,8 @@ impl CloudflaredDriver {
             mode: CloudflaredMode::Quick,
             binary: PathBuf::from("cloudflared"),
             startup_timeout: DEFAULT_CLOUDFLARED_STARTUP_TIMEOUT,
+            #[cfg(test)]
+            early_exit_check: NAMED_EARLY_EXIT_CHECK,
         }
     }
 
@@ -490,6 +494,8 @@ impl CloudflaredDriver {
             },
             binary: PathBuf::from("cloudflared"),
             startup_timeout: DEFAULT_CLOUDFLARED_STARTUP_TIMEOUT,
+            #[cfg(test)]
+            early_exit_check: NAMED_EARLY_EXIT_CHECK,
         }
     }
 
@@ -502,6 +508,12 @@ impl CloudflaredDriver {
     #[must_use]
     pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_early_exit_check(mut self, timeout: Duration) -> Self {
+        self.early_exit_check = timeout;
         self
     }
 
@@ -595,7 +607,12 @@ impl TunnelDriver for CloudflaredDriver {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(MAX_STDERR_LINES);
             let drain_task = tokio::spawn(drain_stderr_loop(stderr, secret_token, Some(tx)));
 
-            match tokio::time::timeout(NAMED_EARLY_EXIT_CHECK, child.wait()).await {
+            #[cfg(test)]
+            let early_exit_check = self.early_exit_check;
+            #[cfg(not(test))]
+            let early_exit_check = NAMED_EARLY_EXIT_CHECK;
+
+            match tokio::time::timeout(early_exit_check, child.wait()).await {
                 Ok(Ok(status)) => {
                     let _ = tokio::time::timeout(Duration::from_millis(250), drain_task).await;
                     let mut recent = VecDeque::new();
@@ -1186,25 +1203,19 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Fake cloudflared script for quick & named modes
-        let out_file = dir.path().join("cf_capture.txt");
-        let cf_script = dir.path().join("fake-cloudflared");
-        let script_body = format!(
-            r#"#!/bin/sh
-echo "ARGS=$*" > "{out}"
-echo "TOKEN_LEN=${{#TUNNEL_TOKEN}}" >> "{out}"
+        // 1. Fake cloudflared scripts for quick & named modes (isolated atomic capture files)
+        let quick_script = dir.path().join("fake-cloudflared-quick");
+        let quick_body = r#"#!/bin/sh
 if [ "$1" = "tunnel" ] && [ "$2" = "--no-autoupdate" ] && [ "$3" = "--url" ]; then
   echo "2026-12-26T00:00:00Z INF |  https://demo-quick-77.trycloudflare.com  |" >&2
 fi
 sleep 10
-"#,
-            out = out_file.display()
-        );
-        std::fs::write(&cf_script, script_body).unwrap();
-        std::fs::set_permissions(&cf_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+"#;
+        std::fs::write(&quick_script, quick_body).unwrap();
+        std::fs::set_permissions(&quick_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let quick_driver = CloudflaredDriver::quick()
-            .with_binary(cf_script.clone())
+            .with_binary(quick_script)
             .with_startup_timeout(Duration::from_secs(5));
         let quick_handle = quick_driver.start(4173).await.unwrap();
         assert_eq!(
@@ -1212,6 +1223,24 @@ sleep 10
             "https://demo-quick-77.trycloudflare.com"
         );
         quick_handle.stop().await;
+
+        let out_file = dir.path().join("cf_named_capture.txt");
+        let tmp_file = dir.path().join("cf_named_capture.tmp");
+        let named_script = dir.path().join("fake-cloudflared-named");
+        let named_body = format!(
+            r#"#!/bin/sh
+{{
+  echo "ARGS=$*"
+  echo "TOKEN_LEN=${{#TUNNEL_TOKEN}}"
+}} > "{tmp}"
+mv "{tmp}" "{out}"
+sleep 10
+"#,
+            tmp = tmp_file.display(),
+            out = out_file.display()
+        );
+        std::fs::write(&named_script, named_body).unwrap();
+        std::fs::set_permissions(&named_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let secret_token = "super-secret-cf-token-abc";
         let store = Arc::new(InMemorySecretStore::unlocked());
@@ -1224,12 +1253,20 @@ sleep 10
             .unwrap();
         let named_driver =
             CloudflaredDriver::named("secret://infra/cf_tok", "https://named.example.com", store)
-                .with_binary(cf_script);
+                .with_binary(named_script);
         let named_handle = named_driver.start(4173).await.unwrap();
         assert_eq!(named_handle.public_url(), "https://named.example.com");
         assert!(!format!("{named_handle:?}").contains(secret_token));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let captured = std::fs::read_to_string(&out_file).unwrap();
+        let captured = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(content) = std::fs::read_to_string(&out_file) {
+                    return content;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(captured.contains("ARGS=tunnel --no-autoupdate run"));
         assert!(!captured.contains(secret_token));
         assert!(captured.contains(&format!("TOKEN_LEN={}", secret_token.len())));
@@ -1252,6 +1289,7 @@ sleep 10
         let fail_err =
             CloudflaredDriver::named("secret://infra/cf_tok", "https://named.example.com", store2)
                 .with_binary(fail_script)
+                .with_early_exit_check(Duration::from_secs(5))
                 .start(4173)
                 .await
                 .unwrap_err();
