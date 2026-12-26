@@ -39,5 +39,5 @@ pub enum VaultError {
     InvalidReference(String),
 
     #[error("vault payload serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
+    Serialization(String),
 }

@@ -98,7 +98,7 @@ fn seal_internal(
     header.extend_from_slice(&salt);
     header.extend_from_slice(&nonce);
 
-    let plaintext = Zeroizing::new(serde_json::to_vec(payload)?);
+    let plaintext = Zeroizing::new(serde_json::to_vec(payload).map_err(|e| redact_json_err(&e))?);
     let cipher = XChaCha20Poly1305::new(key.into());
     let ciphertext = cipher
         .encrypt(
@@ -202,7 +202,16 @@ fn decrypt_payload(
             )
             .map_err(|_| VaultError::DecryptionFailed)?,
     );
-    Ok(serde_json::from_slice(plaintext.as_slice())?)
+    serde_json::from_slice(plaintext.as_slice()).map_err(|e| redact_json_err(&e))
+}
+
+fn redact_json_err(err: &serde_json::Error) -> VaultError {
+    VaultError::Serialization(format!(
+        "{:?} at line {}, column {}",
+        err.classify(),
+        err.line(),
+        err.column()
+    ))
 }
 
 #[cfg(test)]
@@ -325,5 +334,46 @@ mod tests {
             open_with_dek(&sealed_pw, &dek),
             Err(VaultError::InvalidEnvelope(_))
         ));
+    }
+
+    #[test]
+    fn serialization_error_redacts_decrypted_payload_secrets() {
+        let dek = [0x42u8; 32];
+        let nonce = [0x11u8; 24];
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        header.extend_from_slice(ENVELOPE_MAGIC);
+        header.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+        header.push(KdfMode::OsKeyringDek as u8);
+        header.extend_from_slice(&[0u8; 16]);
+        header.extend_from_slice(&nonce);
+
+        let malformed_json = br#"{"infra": "CANARY_SECRET_VALUE"}"#;
+        let cipher = XChaCha20Poly1305::new((&dek).into());
+        let ciphertext = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: malformed_json,
+                    aad: header.as_slice(),
+                },
+            )
+            .unwrap();
+
+        let mut sealed = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+        sealed.extend_from_slice(&header);
+        sealed.extend_from_slice(&ciphertext);
+
+        let err = open_with_dek(&sealed, &dek).unwrap_err();
+        assert!(matches!(err, VaultError::Serialization(_)));
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+        assert!(
+            !display.contains("CANARY_SECRET_VALUE"),
+            "Display leaked secret: {display}"
+        );
+        assert!(
+            !debug.contains("CANARY_SECRET_VALUE"),
+            "Debug leaked secret: {debug}"
+        );
     }
 }
