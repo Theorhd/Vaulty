@@ -382,6 +382,19 @@ impl McpHub {
         self.supervisor.status_snapshots(&cfg)
     }
 
+    /// Returns the deduplicated list of enabled server names exposed by `profile`.
+    #[must_use]
+    pub fn profile_servers(&self, profile: &str) -> Vec<String> {
+        let cfg = read_unpoisoned(&self.config);
+        let Some(prof) = cfg.profiles.get(profile) else {
+            return Vec::new();
+        };
+        dedup_preserve_order(prof.servers.clone())
+            .into_iter()
+            .filter(|id| cfg.servers.get(id).is_some_and(|srv| srv.enabled))
+            .collect()
+    }
+
     async fn dispatch(
         &self,
         ctx: &ClientSessionContext,
