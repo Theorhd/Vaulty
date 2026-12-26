@@ -31,6 +31,9 @@ pub enum RemoteError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 
@@ -45,6 +48,11 @@ impl RemoteError {
             Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg.clone()),
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone()),
+            Self::TooManyRequests(msg) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                msg.clone(),
+            ),
             Self::Tunnel(msg) => {
                 tracing::warn!(error = %msg, "remote tunnel error");
                 (

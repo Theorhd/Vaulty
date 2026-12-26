@@ -338,4 +338,53 @@ mod tests {
         assert_eq!(pm.verify_pin(second.pin.expose()).unwrap(), "personal");
         assert!(!pm.is_open());
     }
+
+    #[test]
+    fn concurrent_verify_pin_and_local_approval_consume_succeed_exactly_once() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let pm = Arc::new(PairingManager::new());
+        let dto = pm.start_pairing("work", None, 300);
+        let pin = dto.pin.expose().to_string();
+
+        let threads = 16;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let pm = Arc::clone(&pm);
+            let barrier = Arc::clone(&barrier);
+            let pin = pin.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                pm.verify_pin(&pin).is_ok()
+            }));
+        }
+        let pin_wins: usize = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().then_some(()))
+            .count();
+        assert_eq!(pin_wins, 1);
+        assert!(!pm.is_open());
+
+        let tokens = Arc::new(LocalApprovalTokens::new());
+        let tok = tokens.issue("req-race", 300);
+        let barrier2 = Arc::new(Barrier::new(threads));
+        let mut handles2 = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let tokens = Arc::clone(&tokens);
+            let barrier2 = Arc::clone(&barrier2);
+            let tok = tok.clone();
+            handles2.push(thread::spawn(move || {
+                barrier2.wait();
+                tokens.consume(&tok).is_some()
+            }));
+        }
+        let tok_wins: usize = handles2
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().then_some(()))
+            .count();
+        assert_eq!(tok_wins, 1);
+        assert!(tokens.peek(&tok).is_none());
+    }
 }

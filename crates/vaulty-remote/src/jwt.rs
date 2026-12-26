@@ -9,6 +9,8 @@ use crate::state_store::{generate_random_hex, unix_now};
 
 /// Default access token lifetime (15 minutes).
 pub const ACCESS_TOKEN_TTL_SECS: u64 = 900;
+/// Maximum accepted compact JWT length before decoding or touching the vault.
+pub const MAX_JWT_LEN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct JwtHeader {
@@ -30,9 +32,36 @@ pub struct JwtClaims {
     pub jti: String,
     pub iat: u64,
     pub exp: u64,
+    #[serde(default)]
+    pub epoch: u64,
 }
 
-/// Issues a compact RFC 7515 / RFC 8037 EdDSA (`Ed25519`) JWT access token.
+/// Validates basic 3-part dot-separated JWT structure and length cap without touching the vault.
+pub fn validate_jwt_structure(token: &str) -> Result<(&str, &str, &str), RemoteError> {
+    if token.is_empty() || token.len() > MAX_JWT_LEN {
+        return Err(RemoteError::Unauthorized("malformed JWT".into()));
+    }
+    let mut parts = token.split('.');
+    let Some(header_b64) = parts.next() else {
+        return Err(RemoteError::Unauthorized("malformed JWT".into()));
+    };
+    let Some(claims_b64) = parts.next() else {
+        return Err(RemoteError::Unauthorized("malformed JWT".into()));
+    };
+    let Some(sig_b64) = parts.next() else {
+        return Err(RemoteError::Unauthorized("malformed JWT".into()));
+    };
+    if parts.next().is_some()
+        || header_b64.is_empty()
+        || claims_b64.is_empty()
+        || sig_b64.is_empty()
+    {
+        return Err(RemoteError::Unauthorized("malformed JWT".into()));
+    }
+    Ok((header_b64, claims_b64, sig_b64))
+}
+
+/// Issues a compact RFC 7515 / RFC 8037 EdDSA (`Ed25519`) JWT access token with `epoch = 0`.
 ///
 /// Returns `(token, jti, exp_unix)`.
 pub fn issue_access_token(
@@ -42,6 +71,21 @@ pub fn issue_access_token(
     client_id: &str,
     profile: &str,
     ttl_secs: u64,
+) -> Result<(Zeroizing<String>, String, u64), RemoteError> {
+    issue_access_token_with_epoch(seed, issuer, audience, client_id, profile, ttl_secs, 0)
+}
+
+/// Issues a compact RFC 7515 / RFC 8037 EdDSA (`Ed25519`) JWT access token bound to `epoch`.
+///
+/// Returns `(token, jti, exp_unix)`.
+pub fn issue_access_token_with_epoch(
+    seed: &[u8; 32],
+    issuer: &str,
+    audience: &str,
+    client_id: &str,
+    profile: &str,
+    ttl_secs: u64,
+    epoch: u64,
 ) -> Result<(Zeroizing<String>, String, u64), RemoteError> {
     let iat = unix_now();
     let exp = iat.saturating_add(ttl_secs);
@@ -61,6 +105,7 @@ pub fn issue_access_token(
         jti: jti.clone(),
         iat,
         exp,
+        epoch,
     };
 
     let header_json = serde_json::to_vec(&header)
@@ -81,7 +126,8 @@ pub fn issue_access_token(
 }
 
 /// Verifies a compact EdDSA (`Ed25519`) JWT using strict Ed25519 signature verification,
-/// validating `alg == "EdDSA"`, `exp > now_unix`, `iss`, and `aud`.
+/// validating `alg == "EdDSA"`, `typ == "JWT"`, `exp > now_unix`, `iat <= now_unix`,
+/// `iat < exp`, `sub == client_id`, `iss`, and `aud`.
 pub fn verify_access_token(
     seed: &[u8; 32],
     token: &str,
@@ -89,23 +135,7 @@ pub fn verify_access_token(
     expected_audience: &str,
     now_unix: u64,
 ) -> Result<JwtClaims, RemoteError> {
-    let mut parts = token.split('.');
-    let Some(header_b64) = parts.next() else {
-        return Err(RemoteError::Unauthorized("malformed JWT".into()));
-    };
-    let Some(claims_b64) = parts.next() else {
-        return Err(RemoteError::Unauthorized("malformed JWT".into()));
-    };
-    let Some(sig_b64) = parts.next() else {
-        return Err(RemoteError::Unauthorized("malformed JWT".into()));
-    };
-    if parts.next().is_some()
-        || header_b64.is_empty()
-        || claims_b64.is_empty()
-        || sig_b64.is_empty()
-    {
-        return Err(RemoteError::Unauthorized("malformed JWT".into()));
-    }
+    let (header_b64, claims_b64, sig_b64) = validate_jwt_structure(token)?;
 
     let header_bytes = URL_SAFE_NO_PAD
         .decode(header_b64)
@@ -116,6 +146,9 @@ pub fn verify_access_token(
         return Err(RemoteError::Unauthorized(
             "unsupported JWT algorithm".into(),
         ));
+    }
+    if header.typ.as_deref() != Some("JWT") {
+        return Err(RemoteError::Unauthorized("invalid JWT type header".into()));
     }
     if header.crit.is_some() {
         return Err(RemoteError::Unauthorized(
@@ -143,6 +176,9 @@ pub fn verify_access_token(
     let claims: JwtClaims = serde_json::from_slice(&claims_bytes)
         .map_err(|_| RemoteError::Unauthorized("invalid JWT claims".into()))?;
 
+    if claims.iat > now_unix || claims.iat >= claims.exp {
+        return Err(RemoteError::Unauthorized("invalid JWT timestamps".into()));
+    }
     if claims.exp <= now_unix {
         return Err(RemoteError::Unauthorized("JWT expired".into()));
     }
@@ -152,7 +188,12 @@ pub fn verify_access_token(
     if claims.aud != expected_audience {
         return Err(RemoteError::Unauthorized("invalid JWT audience".into()));
     }
-    if claims.jti.is_empty() || claims.client_id.is_empty() || claims.profile.is_empty() {
+    if claims.jti.is_empty()
+        || claims.client_id.is_empty()
+        || claims.sub.is_empty()
+        || claims.sub != claims.client_id
+        || claims.profile.is_empty()
+    {
         return Err(RemoteError::Unauthorized("incomplete JWT claims".into()));
     }
 
@@ -341,5 +382,109 @@ mod tests {
             )
             .is_err());
         }
+
+        let oversized = format!("{}.{}.{}", "a".repeat(2048), "b".repeat(2048), "c");
+        assert!(validate_jwt_structure(&oversized).is_err());
+    }
+
+    fn sign_custom_jwt(seed: &[u8; 32], header_json: &[u8], claims: &JwtClaims) -> String {
+        let header_b64 = URL_SAFE_NO_PAD.encode(header_json);
+        let claims_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+        let signing_input = format!("{header_b64}.{claims_b64}");
+        let sig = SigningKey::from_bytes(seed).sign(signing_input.as_bytes());
+        format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    }
+
+    #[test]
+    fn rejects_wrong_typ_empty_sub_mismatched_sub_and_invalid_iat_exp() {
+        let seed = test_seed();
+        let now = unix_now();
+        let base_claims = JwtClaims {
+            iss: "https://vaulty.example".into(),
+            sub: "client_1".into(),
+            aud: "https://vaulty.example/mcp".into(),
+            client_id: "client_1".into(),
+            profile: "work".into(),
+            jti: "jti-1".into(),
+            iat: now,
+            exp: now + 900,
+            epoch: 0,
+        };
+
+        // Missing typ header
+        let missing_typ = sign_custom_jwt(&seed, br#"{"alg":"EdDSA"}"#, &base_claims);
+        assert!(verify_access_token(
+            &seed,
+            &missing_typ,
+            "https://vaulty.example",
+            "https://vaulty.example/mcp",
+            now,
+        )
+        .is_err());
+
+        // Wrong typ header
+        let wrong_typ = sign_custom_jwt(&seed, br#"{"alg":"EdDSA","typ":"at+jwt"}"#, &base_claims);
+        assert!(verify_access_token(
+            &seed,
+            &wrong_typ,
+            "https://vaulty.example",
+            "https://vaulty.example/mcp",
+            now,
+        )
+        .is_err());
+
+        // Empty sub
+        let mut empty_sub = base_claims.clone();
+        empty_sub.sub = String::new();
+        let tok = sign_custom_jwt(&seed, br#"{"alg":"EdDSA","typ":"JWT"}"#, &empty_sub);
+        assert!(verify_access_token(
+            &seed,
+            &tok,
+            "https://vaulty.example",
+            "https://vaulty.example/mcp",
+            now,
+        )
+        .is_err());
+
+        // Mismatched sub != client_id
+        let mut bad_sub = base_claims.clone();
+        bad_sub.sub = "other_client".into();
+        let tok = sign_custom_jwt(&seed, br#"{"alg":"EdDSA","typ":"JWT"}"#, &bad_sub);
+        assert!(verify_access_token(
+            &seed,
+            &tok,
+            "https://vaulty.example",
+            "https://vaulty.example/mcp",
+            now,
+        )
+        .is_err());
+
+        // iat > now
+        let mut future_iat = base_claims.clone();
+        future_iat.iat = now + 10;
+        future_iat.exp = now + 900;
+        let tok = sign_custom_jwt(&seed, br#"{"alg":"EdDSA","typ":"JWT"}"#, &future_iat);
+        assert!(verify_access_token(
+            &seed,
+            &tok,
+            "https://vaulty.example",
+            "https://vaulty.example/mcp",
+            now,
+        )
+        .is_err());
+
+        // iat >= exp
+        let mut inverted = base_claims;
+        inverted.iat = now;
+        inverted.exp = now;
+        let tok = sign_custom_jwt(&seed, br#"{"alg":"EdDSA","typ":"JWT"}"#, &inverted);
+        assert!(verify_access_token(
+            &seed,
+            &tok,
+            "https://vaulty.example",
+            "https://vaulty.example/mcp",
+            now,
+        )
+        .is_err());
     }
 }

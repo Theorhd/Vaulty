@@ -395,6 +395,15 @@ impl McpHub {
             .collect()
     }
 
+    /// Returns whether `profile` enables blind injection of user-namespace secrets.
+    #[must_use]
+    pub fn profile_expose_user_secrets(&self, profile: &str) -> bool {
+        let cfg = read_unpoisoned(&self.config);
+        cfg.profiles
+            .get(profile)
+            .is_some_and(|prof| prof.expose_user_secrets)
+    }
+
     async fn dispatch(
         &self,
         ctx: &ClientSessionContext,
