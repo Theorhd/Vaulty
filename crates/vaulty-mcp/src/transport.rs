@@ -28,6 +28,7 @@ use crate::protocol::{JsonRpcId, JsonRpcResponse, JSONRPC_VERSION, MCP_PROTOCOL_
 use crate::McpError;
 
 const STDIO_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type PendingMap = Arc<StdMutex<HashMap<i64, oneshot::Sender<Result<Value, McpError>>>>>;
@@ -337,6 +338,17 @@ fn parse_server_url(server_id: &str, config: &ServerConfig) -> Result<reqwest::U
     reqwest::Url::parse(raw).map_err(|e| {
         McpError::Transport(format!("invalid url '{raw}' for server '{server_id}': {e}"))
     })
+}
+
+fn build_http_client(server_id: &str) -> Result<reqwest::Client, McpError> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|e| {
+            McpError::Transport(format!(
+                "failed to build HTTP client for '{server_id}': {e}"
+            ))
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -716,11 +728,7 @@ impl StreamableHttpTransport {
     ) -> Result<Self, McpError> {
         let url = parse_server_url(server_id, config)?;
         let headers = build_sensitive_headers(server_id, config, store)?;
-        let client = reqwest::Client::builder().build().map_err(|e| {
-            McpError::Transport(format!(
-                "failed to build HTTP client for '{server_id}': {e}"
-            ))
-        })?;
+        let client = build_http_client(server_id)?;
 
         Ok(Self {
             server_id: server_id.to_string(),
@@ -952,27 +960,53 @@ impl LegacySseTransport {
         store: &dyn SecretStore,
         list_changed_tx: broadcast::Sender<String>,
     ) -> Result<Self, McpError> {
+        Self::connect_with_timeout(
+            server_id,
+            config,
+            store,
+            list_changed_tx,
+            SSE_HANDSHAKE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn connect_with_timeout(
+        server_id: &str,
+        config: &ServerConfig,
+        store: &dyn SecretStore,
+        list_changed_tx: broadcast::Sender<String>,
+        handshake_timeout: Duration,
+    ) -> Result<Self, McpError> {
         let base_url = parse_server_url(server_id, config)?;
         let headers = build_sensitive_headers(server_id, config, store)?;
-        let client = reqwest::Client::builder().build().map_err(|e| {
-            McpError::Transport(format!(
-                "failed to build SSE HTTP client for '{server_id}': {e}"
-            ))
-        })?;
+        let client = build_http_client(server_id)?;
+        let deadline = tokio::time::Instant::now() + handshake_timeout;
 
-        let mut resp = client
-            .get(base_url.clone())
-            .headers(headers.clone())
-            .header(ACCEPT, "text/event-stream")
-            .send()
-            .await
-            .map_err(|e| {
-                McpError::Transport(format!("SSE connect GET to '{server_id}' failed: {e}"))
-            })?;
+        let mut resp = tokio::time::timeout_at(
+            deadline,
+            client
+                .get(base_url.clone())
+                .headers(headers.clone())
+                .header(ACCEPT, "text/event-stream")
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            McpError::Transport(format!(
+                "timed out waiting for SSE connect headers from '{server_id}'"
+            ))
+        })?
+        .map_err(|e| {
+            McpError::Transport(format!("SSE connect GET to '{server_id}' failed: {e}"))
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = tokio::time::timeout_at(deadline, resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             return Err(McpError::Transport(format!(
                 "SSE connect GET to '{server_id}' returned {status}: {body}"
             )));
@@ -980,8 +1014,8 @@ impl LegacySseTransport {
 
         let mut decoder = SseDecoder::new();
         let mut buffered_events = Vec::new();
-        let post_url = tokio::time::timeout(
-            SSE_HANDSHAKE_TIMEOUT,
+        let post_url = tokio::time::timeout_at(
+            deadline,
             wait_for_endpoint_event(
                 server_id,
                 &base_url,
@@ -1669,5 +1703,41 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!transport.is_alive());
         transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_transport_times_out_when_server_never_replies_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let store = InMemorySecretStore::unlocked();
+        let mut cfg = test_server_config(TransportKind::Sse);
+        cfg.url = Some(format!("http://{addr}/sse"));
+        let (list_changed_tx, _) = broadcast::channel(4);
+
+        let start = tokio::time::Instant::now();
+        let err = LegacySseTransport::connect_with_timeout(
+            "stalled_sse",
+            &cfg,
+            &store,
+            list_changed_tx,
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(err, McpError::Transport(ref msg) if msg.contains("timed out")),
+            "expected Transport timeout error, got {err:?}"
+        );
+
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
     }
 }
