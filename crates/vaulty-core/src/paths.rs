@@ -201,11 +201,22 @@ pub fn create_dir_secure(dir: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-pub fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+fn parent_dir(path: &Path) -> Result<&Path, CoreError> {
     let parent = path.parent().ok_or_else(|| {
         CoreError::PathResolution(format!("path has no parent directory: {}", path.display()))
     })?;
-    create_dir_secure(parent)?;
+    if parent.as_os_str().is_empty() {
+        Ok(Path::new("."))
+    } else {
+        Ok(parent)
+    }
+}
+
+pub fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let parent = parent_dir(path)?;
+    if !parent.exists() {
+        create_dir_secure(parent)?;
+    }
 
     let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         CoreError::PathResolution(format!("invalid file name: {}", path.display()))
@@ -268,12 +279,11 @@ fn open_secure(path: &Path, truncate: bool) -> Result<File, CoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            CoreError::Io {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|source| CoreError::Io {
                 path: path.to_path_buf(),
                 source,
-            }
-        })?;
+            })?;
     }
     Ok(file)
 }
@@ -371,6 +381,57 @@ mod tests {
             let file_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700);
             assert_eq!(file_mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn write_atomic_secure_preserves_existing_parent_dir_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_dir = tmp.path().join("shared");
+        fs::create_dir(&shared_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let target = shared_dir.join("client.json");
+        write_atomic_secure(&target, b"{}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o755);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Bare relative filename must resolve its parent to "." rather than fail.
+        assert_eq!(parent_dir(Path::new("foo.toml")).unwrap(), Path::new("."));
+        assert!(parent_dir(Path::new("/")).is_err());
+
+        // Missing parent directory is still created with 0700.
+        let nested_dir = shared_dir.join("new_sub");
+        let nested_file = nested_dir.join("secret.toml");
+        write_atomic_secure(&nested_file, b"ok").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&nested_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 }

@@ -307,9 +307,16 @@ impl Config {
         }
 
         for (name, server) in &self.servers {
-            if name.trim().is_empty() || name.contains(':') {
+            if name.is_empty()
+                || name == "vaulty"
+                || name.contains(':')
+                || name.contains("__")
+                || name.contains('/')
+                || name.contains('\\')
+                || name.chars().any(char::is_whitespace)
+            {
                 return Err(CoreError::ConfigValidation(format!(
-                    "server name '{name}' must be non-empty and cannot contain ':'"
+                    "server name '{name}' must be non-empty, not 'vaulty', and cannot contain ':', '__', '/', '\\', or whitespace"
                 )));
             }
             match server.transport {
@@ -332,6 +339,15 @@ impl Config {
         }
 
         for (profile_name, profile) in &self.profiles {
+            if profile_name.is_empty()
+                || profile_name.contains('/')
+                || profile_name.contains('\\')
+                || profile_name.chars().any(char::is_whitespace)
+            {
+                return Err(CoreError::ConfigValidation(format!(
+                    "profile name '{profile_name}' must be non-empty and cannot contain '/', '\\', or whitespace"
+                )));
+            }
             for srv in &profile.servers {
                 if !self.servers.contains_key(srv) {
                     return Err(CoreError::ConfigValidation(format!(
@@ -599,5 +615,43 @@ transport = "http"
             Config::parse_toml(bad_server_name),
             Err(CoreError::ConfigValidation(_))
         ));
+    }
+
+    #[test]
+    fn rejects_reserved_and_delimiter_server_names() {
+        for name in ["", "vaulty", "a:b", "my__srv", "a/b", r"a\b", "bad name"] {
+            let mut cfg = Config::default();
+            cfg.servers.insert(
+                name.to_string(),
+                ServerConfig {
+                    enabled: true,
+                    transport: TransportKind::Stdio,
+                    command: Some("echo".into()),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    url: None,
+                    headers: BTreeMap::new(),
+                    lifecycle: LifecycleMode::Shared,
+                    idle_timeout_secs: 300,
+                },
+            );
+            assert!(
+                matches!(cfg.validate(), Err(CoreError::ConfigValidation(_))),
+                "expected server name {name:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_delimiter_profile_names() {
+        for name in ["", "a/b", r"a\b", "bad profile"] {
+            let mut cfg = Config::default();
+            cfg.profiles
+                .insert(name.to_string(), ProfileConfig::default());
+            assert!(
+                matches!(cfg.validate(), Err(CoreError::ConfigValidation(_))),
+                "expected profile name {name:?} to be rejected"
+            );
+        }
     }
 }

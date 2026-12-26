@@ -68,6 +68,7 @@ pub enum IpcRequest {
         request_id: String,
         decision: ApprovalDecision,
     },
+    ListSecrets,
     LockVault,
     UnlockVault {
         passphrase: Option<RedactedString>,
@@ -231,6 +232,15 @@ mod tests {
         assert!(!evt_line.contains('\n'));
         let decoded_evt: DaemonEvent = serde_json::from_str(&evt_line).unwrap();
         assert_eq!(evt, decoded_evt);
+    }
+
+    #[test]
+    fn list_secrets_request_roundtrips() {
+        let req = IpcRequest::ListSecrets;
+        let line = serde_json::to_string(&req).unwrap();
+        assert_eq!(line, r#"{"type":"list_secrets"}"#);
+        let decoded: IpcRequest = serde_json::from_str(&line).unwrap();
+        assert_eq!(req, decoded);
     }
 
     #[test]

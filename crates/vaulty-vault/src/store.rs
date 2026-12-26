@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use vaulty_core::paths::write_atomic_secure;
+use vaulty_core::CoreError;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
@@ -180,10 +181,27 @@ pub struct FileVaultStore {
 
 impl std::fmt::Debug for FileVaultStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FileVaultStore")
-            .field("path", &self.path)
-            .field("unlocked", &self.is_unlocked())
-            .finish()
+        let state = match self.state.try_read() {
+            Ok(guard) => {
+                if guard.is_some() {
+                    "unlocked"
+                } else {
+                    "locked"
+                }
+            }
+            Err(_) => "<contended>",
+        };
+        let mut ds = f.debug_struct("FileVaultStore");
+        ds.field("path", &self.path).field("state", &state);
+        match self.auto_lock.try_read() {
+            Ok(guard) => {
+                ds.field("auto_lock", &*guard);
+            }
+            Err(_) => {
+                ds.field("auto_lock", &"<contended>");
+            }
+        }
+        ds.finish()
     }
 }
 
@@ -243,15 +261,26 @@ impl FileVaultStore {
         Ok(())
     }
 
+    fn read_vault_file(&self) -> Result<Vec<u8>, VaultError> {
+        fs::read(&self.path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                VaultError::NotInitialized(self.path.display().to_string())
+            } else {
+                VaultError::Core(CoreError::Io {
+                    path: self.path.clone(),
+                    source,
+                })
+            }
+        })
+    }
+
     pub fn kdf_mode(&self) -> Result<KdfMode, VaultError> {
-        let raw = fs::read(&self.path)
-            .map_err(|_| VaultError::NotInitialized(self.path.display().to_string()))?;
+        let raw = self.read_vault_file()?;
         peek_kdf_mode(&raw)
     }
 
     pub fn unlock_keyring(&self) -> Result<(), VaultError> {
-        let raw = fs::read(&self.path)
-            .map_err(|_| VaultError::NotInitialized(self.path.display().to_string()))?;
+        let raw = self.read_vault_file()?;
         let dek = self
             .keyring
             .load_dek()?
@@ -267,8 +296,7 @@ impl FileVaultStore {
     }
 
     pub fn unlock_passphrase(&self, passphrase: &str) -> Result<(), VaultError> {
-        let raw = fs::read(&self.path)
-            .map_err(|_| VaultError::NotInitialized(self.path.display().to_string()))?;
+        let raw = self.read_vault_file()?;
         let payload = open_with_passphrase(&raw, passphrase)?;
         let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
         *guard = Some(UnlockedState {
@@ -717,5 +745,80 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn read_errors_distinguish_missing_file_from_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MockKeyring::default());
+
+        let missing = FileVaultStore::new(dir.path().join("missing.enc"), keyring.clone());
+        assert!(matches!(
+            missing.kdf_mode(),
+            Err(VaultError::NotInitialized(_))
+        ));
+        assert!(matches!(
+            missing.unlock_keyring(),
+            Err(VaultError::NotInitialized(_))
+        ));
+        assert!(matches!(
+            missing.unlock_passphrase("pw"),
+            Err(VaultError::NotInitialized(_))
+        ));
+
+        let is_dir = dir.path().join("a_directory");
+        fs::create_dir(&is_dir).unwrap();
+        let bad = FileVaultStore::new(is_dir, keyring);
+        assert!(matches!(
+            bad.kdf_mode(),
+            Err(VaultError::Core(CoreError::Io { .. }))
+        ));
+        assert!(matches!(
+            bad.unlock_keyring(),
+            Err(VaultError::Core(CoreError::Io { .. }))
+        ));
+        assert!(matches!(
+            bad.unlock_passphrase("pw"),
+            Err(VaultError::Core(CoreError::Io { .. }))
+        ));
+    }
+
+    #[test]
+    fn debug_fmt_is_non_blocking_read_only_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keyring = Arc::new(MockKeyring::default());
+        let store = FileVaultStore::new(vault_path, keyring);
+
+        let locked_dbg = format!("{store:?}");
+        assert!(locked_dbg.contains(r#"state: "locked""#));
+
+        store.init_keyring().unwrap();
+        store
+            .set(
+                SecretNamespace::User,
+                "API_KEY",
+                Zeroizing::new("super-secret-token-value".into()),
+            )
+            .unwrap();
+        store.set_auto_lock(Some(Duration::from_nanos(1)));
+        std::thread::sleep(Duration::from_millis(5));
+
+        let unlocked_dbg = format!("{store:?}");
+        assert!(unlocked_dbg.contains(r#"state: "unlocked""#));
+        assert!(!unlocked_dbg.contains("super-secret-token-value"));
+
+        // Holding write locks on the same thread must not deadlock or panic.
+        {
+            let _state_guard = store.state.write().unwrap();
+            let _auto_lock_guard = store.auto_lock.write().unwrap();
+            let contended_dbg = format!("{store:?}");
+            assert!(contended_dbg.contains(r#"state: "<contended>""#));
+            assert!(contended_dbg.contains(r#"auto_lock: "<contended>""#));
+            assert!(!contended_dbg.contains("super-secret-token-value"));
+        }
+
+        // Debug formatting must not have triggered auto-lock mutation.
+        assert!(store.state.read().unwrap().is_some());
     }
 }
