@@ -45,6 +45,34 @@ Vaulty is organized as a 6-crate Cargo workspace with an acyclic dependency grap
 
 ---
 
+## Install
+
+### One-line installer (recommended — verifies SHA-256)
+
+**macOS / Linux** (installs to `~/.local/bin`, override with `VAULTY_INSTALL_DIR`, pin version with `VAULTY_VERSION=v0.1.0`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Theorhd/Vaulty/main/install.sh | sh
+```
+
+**Windows (PowerShell)** (installs to `%LOCALAPPDATA%\Programs\Vaulty\bin` and adds it to your user `PATH`):
+
+```powershell
+irm https://raw.githubusercontent.com/Theorhd/Vaulty/main/install.ps1 | iex
+```
+
+### Prebuilt binaries
+
+Download the archive for your platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or `x86_64-pc-windows-msvc`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Theorhd/Vaulty/releases).
+
+### Via Cargo
+
+```sh
+cargo install --git https://github.com/Theorhd/Vaulty.git vaulty-cli
+```
+
+---
+
 ## Build & Requirements
 
 - **Rust toolchain:** `>= 1.89` (MSRV declared in `Cargo.toml`)
