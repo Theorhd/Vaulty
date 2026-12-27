@@ -1897,10 +1897,12 @@ mod tests {
 
         let mut cfg = test_server_config(TransportKind::Stdio);
         if cfg!(target_os = "windows") {
-            cfg.command = Some("cmd".into());
+            cfg.command = Some("powershell.exe".into());
             cfg.args = vec![
-                "/C".into(),
-                "echo leaked=%API_TOKEN% 1>&2 & set /p line1= & echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"echoed\":true}} & echo {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"} & set /p line2= & exit /b 0".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "[Console]::Error.WriteLine(\"leaked=$env:API_TOKEN\"); $null = [Console]::In.ReadLine(); [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"echoed\":true}}'); [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}'); $null = [Console]::In.ReadLine(); exit 0".into(),
             ];
         } else {
             cfg.command = Some("/bin/sh".into());
@@ -1931,19 +1933,22 @@ mod tests {
         assert!(transport.is_alive());
         assert!(!format!("{transport:?}").contains(raw_secret));
 
-        let res = transport
-            .request("tools/list", Some(&json!({})))
-            .await
-            .unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport.request("tools/list", Some(&json!({}))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(res["echoed"], true);
 
-        let changed_srv = tokio::time::timeout(Duration::from_secs(2), list_changed_rx.recv())
+        let changed_srv = tokio::time::timeout(Duration::from_secs(5), list_changed_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(changed_srv, "stdio_srv");
 
-        let log_evt = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+        let log_evt = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1957,7 +1962,13 @@ mod tests {
             other => panic!("expected DaemonEvent::Log, got {other:?}"),
         }
 
-        let err = transport.request("tools/list", None).await.unwrap_err();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport.request("tools/list", None),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(matches!(err, McpError::UpstreamUnavailable { .. }));
 
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2235,11 +2246,12 @@ mod tests {
         let store = InMemorySecretStore::unlocked();
         let mut cfg = test_server_config(TransportKind::Stdio);
         if cfg!(target_os = "windows") {
-            cfg.command = Some("cmd".into());
+            cfg.command = Some("powershell.exe".into());
             cfg.args = vec![
-                "/V:ON".into(),
-                "/C".into(),
-                "set /p init_req= & echo {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"} & set /p r1= & echo {\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"} & set /p r2= & echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":!r1!,\"unknown_reply\":!r2!}}".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "$null = [Console]::In.ReadLine(); [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"}'); $r1 = [Console]::In.ReadLine(); [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"}'); $r2 = [Console]::In.ReadLine(); [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":' + $r1 + ',\"unknown_reply\":' + $r2 + '}}')".into(),
             ];
         } else {
             cfg.command = Some("/bin/sh".into());
@@ -2277,7 +2289,7 @@ mod tests {
             .unwrap();
 
         let res = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(10),
             transport.request("initialize", Some(&json!({}))),
         )
         .await
@@ -2349,10 +2361,12 @@ mod tests {
 
         let mut cfg = test_server_config(TransportKind::Stdio);
         if cfg!(windows) {
-            cfg.command = Some("cmd".into());
+            cfg.command = Some("powershell.exe".into());
             cfg.args = vec![
-                "/C".into(),
-                "echo leaked=secret://infra/cli_tok 1>&2 & set /p _line=& echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "$tok = 'Bearer secret://infra/cli_tok'; [Console]::Error.WriteLine(\"leaked=$tok\"); $null = [Console]::In.ReadLine(); [Console]::Out.WriteLine('{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"arg\":\"' + $tok + '\"}}')".into(),
             ];
         } else {
             cfg.command = Some("/bin/sh".into());
@@ -2379,17 +2393,15 @@ mod tests {
         .unwrap();
 
         let res = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(10),
             transport.request("ping", Some(&json!({}))),
         )
         .await
         .unwrap()
         .unwrap();
-        if !cfg!(windows) {
-            assert_eq!(res["arg"], format!("Bearer {secret}"));
-        }
+        assert_eq!(res["arg"], format!("Bearer {secret}"));
 
-        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+        let ev = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match events_rx.recv().await.unwrap() {
                     DaemonEvent::Log(entry) if entry.source == "arg_srv" => return entry,
