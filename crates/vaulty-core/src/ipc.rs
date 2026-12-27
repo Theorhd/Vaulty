@@ -41,6 +41,15 @@ impl<'de> Deserialize<'de> for RedactedString {
     }
 }
 
+/// Returns `true` if `hash` is exactly 64 lowercase hexadecimal characters (SHA-256 digest).
+#[must_use]
+pub fn is_valid_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -63,12 +72,40 @@ pub enum IpcRequest {
     RevokeCloudClient {
         client_id: String,
     },
+    RegisterLocalToken {
+        client_id: String,
+        profile: String,
+        token_hash: String,
+    },
+    RevokeLocalTokens {
+        client_id: String,
+    },
+    RevokeLocalTokenHash {
+        client_id: String,
+        token_hash: String,
+    },
+    PruneLocalTokens {
+        client_id: String,
+        keep_token_hash: String,
+    },
     ListPendingApprovals,
     ResolveApproval {
         request_id: String,
         decision: ApprovalDecision,
     },
     ListSecrets,
+    SetSecret {
+        namespace: String,
+        key: String,
+        value: RedactedString,
+    },
+    DeleteSecret {
+        namespace: String,
+        key: String,
+    },
+    GetAuditLog {
+        limit: usize,
+    },
     LockVault,
     UnlockVault {
         passphrase: Option<RedactedString>,
@@ -142,7 +179,7 @@ pub struct CloudClientSummary {
     pub last_used_unix: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequestDto {
     pub request_id: String,
     pub client_name: String,
@@ -152,6 +189,27 @@ pub struct ApprovalRequestDto {
     pub arguments_preview: Value,
     pub secret_keys: Vec<String>,
     pub expires_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_url: Option<String>,
+}
+
+impl fmt::Debug for ApprovalRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRequestDto")
+            .field("request_id", &self.request_id)
+            .field("client_name", &self.client_name)
+            .field("profile", &self.profile)
+            .field("server_id", &self.server_id)
+            .field("tool_name", &self.tool_name)
+            .field("arguments_preview", &self.arguments_preview)
+            .field("secret_keys", &self.secret_keys)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field(
+                "approval_url",
+                &self.approval_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +228,10 @@ pub enum DaemonEvent {
     ApprovalResolved {
         request_id: String,
         decision: ApprovalDecision,
+    },
+    ApprovalCancelled {
+        request_id: String,
+        reason: String,
     },
     TunnelStateChanged(TunnelStatusSnapshot),
     Log(LogEntryDto),
@@ -227,11 +289,31 @@ mod tests {
             }),
             secret_keys: vec!["NUMEROS_CB_1".into()],
             expires_at_unix: 1_800_000_000,
+            approval_url: None,
         });
         let evt_line = serde_json::to_string(&evt).unwrap();
         assert!(!evt_line.contains('\n'));
+        assert!(!evt_line.contains("approval_url"));
         let decoded_evt: DaemonEvent = serde_json::from_str(&evt_line).unwrap();
         assert_eq!(evt, decoded_evt);
+
+        let evt_with_url = DaemonEvent::ApprovalRequested(ApprovalRequestDto {
+            request_id: "req-43".into(),
+            client_name: "ChatGPT".into(),
+            profile: "cloud-safe".into(),
+            server_id: "playwright".into(),
+            tool_name: "fill".into(),
+            arguments_preview: serde_json::json!({}),
+            secret_keys: vec!["NUMEROS_CB_1".into()],
+            expires_at_unix: 1_800_000_000,
+            approval_url: Some("http://127.0.0.1:4173/approve/secret-token-xyz".into()),
+        });
+        let dbg = format!("{evt_with_url:?}");
+        assert!(!dbg.contains("secret-token-xyz"));
+        assert!(dbg.contains("[REDACTED]"));
+        let roundtrip_url: DaemonEvent =
+            serde_json::from_str(&serde_json::to_string(&evt_with_url).unwrap()).unwrap();
+        assert_eq!(evt_with_url, roundtrip_url);
     }
 
     #[test]
@@ -353,5 +435,79 @@ mod tests {
             serde_json::from_str::<DaemonEvent>(&log_json).unwrap(),
             log_evt
         );
+    }
+
+    #[test]
+    fn approval_cancelled_and_get_audit_log_roundtrip() {
+        let req = IpcRequest::GetAuditLog { limit: 50 };
+        let req_line = serde_json::to_string(&req).unwrap();
+        assert!(!req_line.contains('\n'));
+        assert_eq!(req_line, r#"{"type":"get_audit_log","limit":50}"#);
+        let decoded_req: IpcRequest = serde_json::from_str(&req_line).unwrap();
+        assert_eq!(req, decoded_req);
+
+        let evt = DaemonEvent::ApprovalCancelled {
+            request_id: "apr-1".into(),
+            reason: "timed_out".into(),
+        };
+        let evt_line = serde_json::to_string(&evt).unwrap();
+        assert!(!evt_line.contains('\n'));
+        assert_eq!(
+            evt_line,
+            r#"{"event":"approval_cancelled","request_id":"apr-1","reason":"timed_out"}"#
+        );
+        let decoded_evt: DaemonEvent = serde_json::from_str(&evt_line).unwrap();
+        assert_eq!(evt, decoded_evt);
+    }
+
+    #[test]
+    fn secret_and_local_token_ipc_requests_roundtrip_and_redact() {
+        let valid_hash = "a".repeat(64);
+        assert!(is_valid_sha256_hex(&valid_hash));
+        assert!(!is_valid_sha256_hex("short"));
+        assert!(!is_valid_sha256_hex(&"A".repeat(64)));
+        assert!(!is_valid_sha256_hex(&format!("{}g", "a".repeat(63))));
+
+        let set_req = IpcRequest::SetSecret {
+            namespace: "infra".into(),
+            key: "GH_TOKEN".into(),
+            value: RedactedString::new("ghp_super_secret_value"),
+        };
+        let dbg = format!("{set_req:?}");
+        assert!(!dbg.contains("ghp_super_secret_value"));
+        assert!(dbg.contains("[REDACTED]"));
+        let set_line = serde_json::to_string(&set_req).unwrap();
+        assert!(!set_line.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(&set_line).unwrap(),
+            set_req
+        );
+
+        for req in [
+            IpcRequest::DeleteSecret {
+                namespace: "user".into(),
+                key: "CARD_1".into(),
+            },
+            IpcRequest::RegisterLocalToken {
+                client_id: "cursor".into(),
+                profile: "default".into(),
+                token_hash: valid_hash.clone(),
+            },
+            IpcRequest::RevokeLocalTokens {
+                client_id: "cursor".into(),
+            },
+            IpcRequest::RevokeLocalTokenHash {
+                client_id: "cursor".into(),
+                token_hash: valid_hash.clone(),
+            },
+            IpcRequest::PruneLocalTokens {
+                client_id: "cursor".into(),
+                keep_token_hash: valid_hash,
+            },
+        ] {
+            let line = serde_json::to_string(&req).unwrap();
+            assert!(!line.contains('\n'));
+            assert_eq!(serde_json::from_str::<IpcRequest>(&line).unwrap(), req);
+        }
     }
 }

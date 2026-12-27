@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use vaulty_core::config::{Config, ProfileConfig};
+use vaulty_core::config::{Config, ProfileConfig, ServerConfig};
 use vaulty_core::ipc::{DaemonEvent, ServerStatusSnapshot};
+use vaulty_vault::resolver::collect_infra_references;
 use vaulty_vault::SecretStore;
 
 use crate::protocol::{
@@ -37,8 +38,21 @@ pub enum ExposureView {
     DefaultProfile,
     /// Exposes a named profile with `<server>__<item>` namespacing.
     Profile(String),
-    /// Exposes a single configured server with bare tool/prompt names.
-    SingleServer(String),
+    /// Exposes a single configured server with bare tool/prompt names under the given profile policy.
+    /// When `profile` is `None`, falls back to the `"default"` profile policy without requiring
+    /// server membership (used by local single-server bridge sessions). When `profile` is `Some`,
+    /// both profile existence and server membership are enforced fail-closed.
+    SingleServer {
+        server: String,
+        profile: Option<String>,
+    },
+}
+
+/// Notification emitted by [`McpHub`], optionally scoped to a specific client session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetedNotification {
+    pub session_id: Option<String>,
+    pub notification: JsonRpcNotification,
 }
 
 /// Per-client session metadata passed to [`McpHub::handle_request`].
@@ -95,6 +109,26 @@ fn dedup_preserve_order(servers: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn server_infra_fields(server: &ServerConfig) -> impl Iterator<Item = &str> {
+    server
+        .env
+        .values()
+        .map(String::as_str)
+        .chain(server.headers.values().map(String::as_str))
+        .chain(server.url.as_deref())
+        .chain(server.args.iter().map(String::as_str))
+}
+
+fn server_references_infra_key(server: &ServerConfig, key: &str) -> bool {
+    server_infra_fields(server)
+        .any(|raw| collect_infra_references(raw).is_ok_and(|keys| keys.iter().any(|k| k == key)))
+}
+
+fn server_has_infra_refs(server: &ServerConfig) -> bool {
+    server_infra_fields(server)
+        .any(|raw| collect_infra_references(raw).is_ok_and(|keys| !keys.is_empty()))
+}
+
 fn make_notification(method: &str, params: Option<Value>) -> JsonRpcNotification {
     JsonRpcNotification {
         jsonrpc: JSONRPC_VERSION.to_string(),
@@ -103,13 +137,21 @@ fn make_notification(method: &str, params: Option<Value>) -> JsonRpcNotification
     }
 }
 
-fn emit_list_changed_notifications(tx: &broadcast::Sender<JsonRpcNotification>) {
+fn emit_list_changed_notifications(
+    tx: &broadcast::Sender<JsonRpcNotification>,
+    targeted_tx: &broadcast::Sender<TargetedNotification>,
+) {
     for method in [
         "notifications/tools/list_changed",
         "notifications/resources/list_changed",
         "notifications/prompts/list_changed",
     ] {
-        let _ = tx.send(make_notification(method, None));
+        let notif = make_notification(method, None);
+        let _ = tx.send(notif.clone());
+        let _ = targeted_tx.send(TargetedNotification {
+            session_id: None,
+            notification: notif,
+        });
     }
 }
 
@@ -124,6 +166,7 @@ pub struct McpHub {
     secret_proxy: SecretProxyMiddleware,
     events_tx: broadcast::Sender<DaemonEvent>,
     notifications_tx: broadcast::Sender<JsonRpcNotification>,
+    targeted_notifications_tx: broadcast::Sender<TargetedNotification>,
     resource_routes: Arc<StdRwLock<ResourceRouteTable>>,
     route_epoch: Arc<AtomicU64>,
     cancel_token: CancellationToken,
@@ -170,6 +213,7 @@ impl McpHub {
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (notifications_tx, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
+        let (targeted_notifications_tx, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (list_changed_tx, mut list_changed_rx) =
             broadcast::channel(LIST_CHANGED_CHANNEL_CAPACITY);
 
@@ -200,6 +244,7 @@ impl McpHub {
             let cancel = cancel_token.clone();
             let sup = Arc::clone(&supervisor);
             let notif_tx = notifications_tx.clone();
+            let targeted_tx = targeted_notifications_tx.clone();
             let routes = Arc::clone(&resource_routes);
             let epoch = Arc::clone(&route_epoch);
             handle.spawn(async move {
@@ -211,13 +256,13 @@ impl McpHub {
                                 Ok(server_id) => {
                                     sup.invalidate_cache(&server_id);
                                     clear_resource_routes(&routes, &epoch);
-                                    emit_list_changed_notifications(&notif_tx);
+                                    emit_list_changed_notifications(&notif_tx, &targeted_tx);
                                 }
                                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                     tracing::warn!(skipped, "list_changed listener lagged");
                                     sup.invalidate_all_caches();
                                     clear_resource_routes(&routes, &epoch);
-                                    emit_list_changed_notifications(&notif_tx);
+                                    emit_list_changed_notifications(&notif_tx, &targeted_tx);
                                 }
                                 Err(broadcast::error::RecvError::Closed) => break,
                             }
@@ -235,6 +280,7 @@ impl McpHub {
             secret_proxy,
             events_tx,
             notifications_tx,
+            targeted_notifications_tx,
             resource_routes,
             route_epoch,
             cancel_token,
@@ -246,9 +292,17 @@ impl McpHub {
         self.events_tx.subscribe()
     }
 
+    /// Subscribes to broadcast `list_changed` notifications only (never receives session-scoped
+    /// `notifications/progress` messages).
     #[must_use]
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<JsonRpcNotification> {
         self.notifications_tx.subscribe()
+    }
+
+    /// Subscribes to targeted notifications carrying an optional destination `session_id`.
+    #[must_use]
+    pub fn subscribe_targeted_notifications(&self) -> broadcast::Receiver<TargetedNotification> {
+        self.targeted_notifications_tx.subscribe()
     }
 
     #[must_use]
@@ -292,7 +346,7 @@ impl McpHub {
         }
 
         clear_resource_routes(&self.resource_routes, &self.route_epoch);
-        emit_list_changed_notifications(&self.notifications_tx);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
     }
 
     /// Enables or disables a configured server and notifies connected clients.
@@ -311,7 +365,7 @@ impl McpHub {
         }
 
         clear_resource_routes(&self.resource_routes, &self.route_epoch);
-        emit_list_changed_notifications(&self.notifications_tx);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
         Ok(())
     }
 
@@ -328,7 +382,7 @@ impl McpHub {
 
         self.supervisor.restart_server(server_id).await;
         clear_resource_routes(&self.resource_routes, &self.route_epoch);
-        emit_list_changed_notifications(&self.notifications_tx);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
         Ok(())
     }
 
@@ -348,11 +402,89 @@ impl McpHub {
         self.supervisor.sweep_idle(&cfg).await;
     }
 
+    /// Invalidates cached server capabilities and resource routes across all active upstreams.
+    pub fn invalidate_all_caches(&self) {
+        self.supervisor.invalidate_all_caches();
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
+    }
+
+    /// Restarts enabled upstream servers whose `env`, `headers`, `url`, or `args`
+    /// reference `secret://infra/<key>`. Idle/stopped servers are a clean no-op.
+    pub async fn restart_servers_referencing_infra_key(&self, key: &str) -> Vec<String> {
+        let server_ids: Vec<String> = {
+            let cfg = read_unpoisoned(&self.config);
+            cfg.servers
+                .iter()
+                .filter(|(_, srv)| srv.enabled && server_references_infra_key(srv, key))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if server_ids.is_empty() {
+            return Vec::new();
+        }
+        for server_id in &server_ids {
+            self.supervisor.restart_server(server_id).await;
+        }
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
+        server_ids
+    }
+
+    /// Stops active upstream transports whose `env`, `headers`, `url`, or `args`
+    /// reference any `secret://infra/<key>` secret (called when locking the vault).
+    pub async fn stop_servers_with_infra_secrets(&self) -> Vec<String> {
+        let server_ids: Vec<String> = {
+            let cfg = read_unpoisoned(&self.config);
+            cfg.servers
+                .iter()
+                .filter(|(_, srv)| server_has_infra_refs(srv))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if server_ids.is_empty() {
+            return Vec::new();
+        }
+        for server_id in &server_ids {
+            self.supervisor.stop_server(server_id).await;
+        }
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
+        server_ids
+    }
+
     /// Returns a status snapshot for every configured upstream server.
     #[must_use]
     pub fn server_statuses(&self) -> Vec<ServerStatusSnapshot> {
         let cfg = read_unpoisoned(&self.config).clone();
         self.supervisor.status_snapshots(&cfg)
+    }
+
+    /// Returns the deduplicated list of enabled server names exposed by `profile`.
+    #[must_use]
+    pub fn profile_servers(&self, profile: &str) -> Vec<String> {
+        let cfg = read_unpoisoned(&self.config);
+        let Some(prof) = cfg.profiles.get(profile) else {
+            return Vec::new();
+        };
+        dedup_preserve_order(prof.servers.clone())
+            .into_iter()
+            .filter(|id| cfg.servers.get(id).is_some_and(|srv| srv.enabled))
+            .collect()
+    }
+
+    /// Returns whether `profile` exists in the current configuration.
+    #[must_use]
+    pub fn has_profile(&self, profile: &str) -> bool {
+        read_unpoisoned(&self.config).profiles.contains_key(profile)
+    }
+
+    /// Returns whether `profile` enables blind injection of user-namespace secrets.
+    #[must_use]
+    pub fn profile_expose_user_secrets(&self, profile: &str) -> bool {
+        let cfg = read_unpoisoned(&self.config);
+        cfg.profiles
+            .get(profile)
+            .is_some_and(|prof| prof.expose_user_secrets)
     }
 
     async fn dispatch(
@@ -415,19 +547,43 @@ impl McpHub {
                     namespaced: true,
                 })
             }
-            ExposureView::SingleServer(server_id) => {
-                if !cfg.servers.contains_key(server_id) {
+            ExposureView::SingleServer { server, profile } => {
+                if !cfg.servers.contains_key(server) {
                     return Err(McpError::InvalidParams(format!(
-                        "unknown server '{server_id}'"
+                        "unknown server '{server}'"
                     )));
                 }
-                let profile = cfg.profiles.get("default").cloned().unwrap_or_default();
-                Ok(ResolvedView {
-                    profile_name: "default".to_string(),
-                    profile,
-                    servers: vec![server_id.clone()],
-                    namespaced: false,
-                })
+                match profile {
+                    Some(profile_name) => {
+                        let profile_cfg = cfg
+                            .profiles
+                            .get(profile_name)
+                            .ok_or_else(|| {
+                                McpError::InvalidParams(format!("unknown profile '{profile_name}'"))
+                            })?
+                            .clone();
+                        if !profile_cfg.servers.iter().any(|s| s == server) {
+                            return Err(McpError::PolicyDenied(format!(
+                                "server '{server}' is not exposed in profile '{profile_name}'"
+                            )));
+                        }
+                        Ok(ResolvedView {
+                            profile_name: profile_name.clone(),
+                            profile: profile_cfg,
+                            servers: vec![server.clone()],
+                            namespaced: false,
+                        })
+                    }
+                    None => {
+                        let profile_cfg = cfg.profiles.get("default").cloned().unwrap_or_default();
+                        Ok(ResolvedView {
+                            profile_name: "default".to_string(),
+                            profile: profile_cfg,
+                            servers: vec![server.clone()],
+                            namespaced: false,
+                        })
+                    }
+                }
             }
         }
     }
@@ -606,9 +762,11 @@ impl McpHub {
         };
 
         let tick_counter = AtomicU64::new(0);
-        let notifications_tx = self.notifications_tx.clone();
+        let targeted_tx = self.targeted_notifications_tx.clone();
+        let target_session_id = ctx.session_id.clone();
         let on_wait_tick = || {
-            let notif_tx = notifications_tx.clone();
+            let notif_tx = targeted_tx.clone();
+            let session_id = target_session_id.clone();
             let token = progress_token.clone();
             let tick = tick_counter.fetch_add(1, Ordering::Relaxed) + 1;
             async move {
@@ -621,7 +779,10 @@ impl McpHub {
                             "message": "Waiting for Vaulty user approval"
                         })),
                     );
-                    let _ = notif_tx.send(notif);
+                    let _ = notif_tx.send(TargetedNotification {
+                        session_id: Some(session_id),
+                        notification: notif,
+                    });
                 }
             }
         };
@@ -631,17 +792,50 @@ impl McpHub {
         let session_id = &ctx.session_id;
         let cwd = ctx.cwd.as_deref();
         let roots = &ctx.roots;
+        let server_id_for_recheck = server_id.clone();
+        let upstream_tool_for_recheck = upstream_tool.clone();
         self.secret_proxy
-            .execute_with_blind_injection(
+            .execute_with_blind_injection_live(
                 &tool_ctx,
                 &cfg,
                 &view.profile,
                 &arguments,
+                || {
+                    let live_cfg = read_unpoisoned(&self.config).clone();
+                    let live_view = self.resolve_view(&live_cfg, &ctx.view)?;
+                    if !live_view.servers.iter().any(|s| s == &server_id_for_recheck) {
+                        return Err(McpError::PolicyDenied(format!(
+                            "server '{server_id_for_recheck}' is not exposed in profile '{}'",
+                            live_view.profile_name
+                        )));
+                    }
+                    if !live_cfg
+                        .servers
+                        .get(&server_id_for_recheck)
+                        .is_some_and(|s| s.enabled)
+                    {
+                        return Err(McpError::PolicyDenied(format!(
+                            "server '{server_id_for_recheck}' is disabled"
+                        )));
+                    }
+                    if live_view
+                        .profile
+                        .tools
+                        .get(&server_id_for_recheck)
+                        .is_some_and(|filter| !filter.is_allowed(&upstream_tool_for_recheck))
+                    {
+                        return Err(McpError::PolicyDenied(format!(
+                            "tool '{server_id_for_recheck}:{upstream_tool_for_recheck}' is denied by profile policy"
+                        )));
+                    }
+                    Ok(Some((live_cfg, live_view.profile)))
+                },
                 on_wait_tick,
-                |injected: ZeroizingJson| async move {
+                |live_cfg: Option<Config>, injected: ZeroizingJson| async move {
+                    let effective_cfg = live_cfg.as_ref().unwrap_or(cfg_for_invoke);
                     supervisor
                         .call_tool_with_context(
-                            cfg_for_invoke,
+                            effective_cfg,
                             &server_id,
                             session_id,
                             &upstream_tool,
@@ -1123,6 +1317,7 @@ mod tests {
             server_id: &str,
             config: &ServerConfig,
             cwd: Option<&Path>,
+            _roots: &[McpRoot],
             _store: &dyn SecretStore,
             _events_tx: broadcast::Sender<DaemonEvent>,
             list_changed_tx: broadcast::Sender<String>,
@@ -1367,6 +1562,7 @@ mod tests {
         );
 
         let mut notif_rx = hub.subscribe_notifications();
+        let mut targeted_rx = hub.subscribe_targeted_notifications();
         let broker = hub.approval_broker();
 
         let ctx = session(ExposureView::DefaultProfile);
@@ -1402,7 +1598,10 @@ mod tests {
             "summarize"
         );
 
-        let single_ctx = session(ExposureView::SingleServer("notes".to_string()));
+        let single_ctx = session(ExposureView::SingleServer {
+            server: "notes".to_string(),
+            profile: None,
+        });
         let single_prompts = hub
             .handle_request(
                 &single_ctx,
@@ -1429,7 +1628,16 @@ mod tests {
         let _ = notif_rx.recv().await.unwrap();
         let _ = notif_rx.recv().await.unwrap();
 
-        // Wait-tick emits notifications/progress when _meta.progressToken is set
+        let tn1 = tokio::time::timeout(Duration::from_secs(1), targeted_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tn1.session_id, None);
+        assert_eq!(tn1.notification.method, "notifications/tools/list_changed");
+        let _ = targeted_rx.recv().await.unwrap();
+        let _ = targeted_rx.recv().await.unwrap();
+
+        // Wait-tick emits notifications/progress targeted strictly to sess-1
         let approver = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let pending = broker.pending_requests();
@@ -1455,18 +1663,29 @@ mod tests {
         assert!(call_resp.error.is_none());
         approver.await.unwrap();
 
-        let progress_notif = tokio::time::timeout(Duration::from_secs(1), notif_rx.recv())
+        // Broadcast subscribe_notifications() must NEVER receive another session's progressToken
+        assert!(
+            notif_rx.try_recv().is_err(),
+            "subscribe_notifications() must not leak notifications/progress"
+        );
+
+        let targeted_progress = tokio::time::timeout(Duration::from_secs(1), targeted_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(progress_notif.method, "notifications/progress");
-        let p = progress_notif.params.unwrap();
+        assert_eq!(targeted_progress.session_id.as_deref(), Some("sess-1"));
+        assert_ne!(targeted_progress.session_id.as_deref(), Some("sess-b"));
+        assert_eq!(
+            targeted_progress.notification.method,
+            "notifications/progress"
+        );
+        let p = targeted_progress.notification.params.unwrap();
         assert_eq!(p["progressToken"], "tok-42");
         assert!(p["progress"].as_u64().unwrap() >= 1);
         assert_eq!(p["message"], "Waiting for Vaulty user approval");
 
         // Drain any extra progress notifications emitted during the 80ms wait
-        while notif_rx.try_recv().is_ok() {}
+        while targeted_rx.try_recv().is_ok() {}
 
         // Reload config removing server stops it and emits list_changed
         hub.reload_config(Config::default()).await;
@@ -2109,7 +2328,10 @@ mod tests {
 
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("list_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "list_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(1),
@@ -2120,7 +2342,10 @@ mod tests {
             .await;
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("call_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "call_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(2),
@@ -2131,7 +2356,10 @@ mod tests {
             .await;
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("res_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "res_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(3),
@@ -2142,7 +2370,10 @@ mod tests {
             .await;
         let _ = hub
             .handle_request(
-                &make_ctx(ExposureView::SingleServer("prompt_srv".to_string())),
+                &make_ctx(ExposureView::SingleServer {
+                    server: "prompt_srv".to_string(),
+                    profile: Some("default".to_string()),
+                }),
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: JsonRpcId::Number(4),
@@ -2161,5 +2392,213 @@ mod tests {
                 "expected cwd forwarded for server '{srv}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn progress_notifications_for_session_a_are_never_delivered_to_session_b() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "PAY_CARD",
+                Zeroizing::new("secret-card-isolate".to_string()),
+            )
+            .unwrap();
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let factory = Arc::new(StubFactory::new());
+        let hub = Arc::new(McpHub::build(
+            base_config(),
+            store,
+            audit,
+            factory,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_millis(20)),
+            None,
+        ));
+
+        let mut broadcast_rx = hub.subscribe_notifications();
+        let mut targeted_rx_for_b = hub.subscribe_targeted_notifications();
+        let broker = hub.approval_broker();
+
+        let ctx_a = ClientSessionContext {
+            session_id: "sess-a".to_string(),
+            client_name: "client-a".to_string(),
+            view: ExposureView::DefaultProfile,
+            cwd: None,
+            roots: vec![],
+        };
+        let ctx_b = ClientSessionContext {
+            session_id: "sess-b".to_string(),
+            client_name: "client-b".to_string(),
+            view: ExposureView::DefaultProfile,
+            cwd: None,
+            roots: vec![],
+        };
+
+        // Session B issues a normal call without progressToken
+        let b_resp = hub
+            .handle_request(
+                &ctx_b,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({ "name": "notes__echo", "arguments": {} })),
+                },
+            )
+            .await;
+        assert!(b_resp.error.is_none());
+
+        let approver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let pending = broker.pending_requests();
+            assert_eq!(pending.len(), 1);
+            broker.resolve(&pending[0].request_id, ApprovalDecision::ApproveOnce);
+        });
+
+        // Session A issues a secret-injected call with progressToken="secret-tok-a"
+        let a_resp = hub
+            .handle_request(
+                &ctx_a,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(2),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "notes__echo",
+                        "arguments": { "val": "{{vault:PAY_CARD}}" },
+                        "_meta": { "progressToken": "secret-tok-a" }
+                    })),
+                },
+            )
+            .await;
+        assert!(a_resp.error.is_none());
+        approver.await.unwrap();
+
+        // Broadcast channel receives zero progress notifications
+        assert!(broadcast_rx.try_recv().is_err());
+
+        // Filtering targeted notifications as session B delivers zero messages for sess-a's token
+        let mut session_b_inbox = Vec::new();
+        let mut session_a_inbox = Vec::new();
+        while let Ok(tn) = targeted_rx_for_b.try_recv() {
+            match tn.session_id.as_deref() {
+                None => {
+                    session_b_inbox.push(tn.notification.clone());
+                    session_a_inbox.push(tn.notification);
+                }
+                Some("sess-b") => session_b_inbox.push(tn.notification),
+                Some("sess-a") => session_a_inbox.push(tn.notification),
+                Some(other) => panic!("unexpected target session {other}"),
+            }
+        }
+        assert!(
+            session_b_inbox.is_empty(),
+            "session B must not receive session A's progressToken, got: {session_b_inbox:?}"
+        );
+        assert!(!session_a_inbox.is_empty());
+        assert_eq!(
+            session_a_inbox[0].params.as_ref().unwrap()["progressToken"],
+            "secret-tok-a"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate3_reload_config_during_approval_wait_denies_injection() {
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "notes".into(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.profiles.get_mut("default").unwrap().servers = vec!["notes".into()];
+        cfg.profiles.get_mut("default").unwrap().expose_user_secrets = true;
+        cfg.user_secrets.insert(
+            "PAY_CARD".into(),
+            UserSecretPolicy {
+                description: "Card".into(),
+                tags: vec![],
+                allowed_tools: vec!["notes:echo".into()],
+                approval: ApprovalMode::Always,
+                block_images: false,
+            },
+        );
+
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "PAY_CARD",
+                Zeroizing::new("4111-1111-1111-1111".into()),
+            )
+            .unwrap();
+        let factory = Arc::new(StubFactory::new());
+        factory.set_behavior(
+            "notes",
+            StubServerBehavior {
+                tools: vec![ToolDefinition {
+                    name: "echo".into(),
+                    description: Some("echo".into()),
+                    input_schema: json!({ "type": "object" }),
+                }],
+                ..Default::default()
+            },
+        );
+
+        let hub = Arc::new(McpHub::new(
+            cfg.clone(),
+            store,
+            Arc::new(InMemoryAuditSink::new()),
+            factory,
+        ));
+        let broker = hub.approval_broker();
+        let hub_for_reload = Arc::clone(&hub);
+        let mut revoked_cfg = cfg;
+        revoked_cfg
+            .profiles
+            .get_mut("default")
+            .unwrap()
+            .servers
+            .clear();
+
+        let approver = tokio::spawn(async move {
+            let req_id = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(req) = broker.pending_requests().into_iter().next() {
+                        return req.request_id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            hub_for_reload.reload_config(revoked_cfg).await;
+            assert!(broker.resolve(&req_id, ApprovalDecision::ApproveOnce));
+        });
+
+        let ctx = ClientSessionContext {
+            session_id: "sess-gate3".into(),
+            client_name: "test".into(),
+            view: ExposureView::DefaultProfile,
+            cwd: None,
+            roots: vec![],
+        };
+        let resp = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "notes__echo",
+                        "arguments": { "val": "{{vault:PAY_CARD}}" }
+                    })),
+                },
+            )
+            .await;
+        approver.await.unwrap();
+
+        let err = resp.error.expect("must fail closed after profile change");
+        assert_eq!(err.code, crate::RPC_ERR_POLICY_DENIED);
     }
 }

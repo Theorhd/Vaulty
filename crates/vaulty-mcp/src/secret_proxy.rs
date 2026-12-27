@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
-use vaulty_core::config::{ApprovalMode, Config, ProfileConfig};
+use vaulty_core::config::{ApprovalMode, Config, ProfileConfig, UserSecretPolicy};
 use vaulty_core::ipc::{ApprovalDecision, ApprovalRequestDto, DaemonEvent};
 use vaulty_core::paths::create_dir_secure;
 use vaulty_core::policy::matches_canonical_tool;
@@ -258,6 +258,15 @@ impl ApprovalBroker {
             .unwrap_or_default()
     }
 
+    /// Returns `true` if `request_id` is currently waiting for approval.
+    #[must_use]
+    pub fn is_pending(&self, request_id: &str) -> bool {
+        self.pending
+            .lock()
+            .map(|guard| guard.contains_key(request_id))
+            .unwrap_or(false)
+    }
+
     pub fn resolve(&self, request_id: &str, decision: ApprovalDecision) -> bool {
         let removed = self
             .pending
@@ -302,12 +311,22 @@ impl ApprovalBroker {
         rx
     }
 
-    pub(crate) fn cancel(&self, request_id: &str) -> bool {
-        self.pending
+    pub fn cancel(&self, request_id: &str, reason: &str) -> bool {
+        let removed = self
+            .pending
             .lock()
             .ok()
             .and_then(|mut guard| guard.remove(request_id))
-            .is_some()
+            .is_some();
+        if removed {
+            if let Some(tx) = &self.event_tx {
+                let _ = tx.send(DaemonEvent::ApprovalCancelled {
+                    request_id: request_id.to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        removed
     }
 }
 
@@ -322,10 +341,10 @@ impl PendingApprovalGuard<'_> {
         self.active = false;
     }
 
-    fn cancel_now(&mut self) {
+    fn cancel_now(&mut self, reason: &str) {
         if self.active {
             self.active = false;
-            self.broker.cancel(&self.request_id);
+            self.broker.cancel(&self.request_id, reason);
         }
     }
 }
@@ -333,7 +352,7 @@ impl PendingApprovalGuard<'_> {
 impl Drop for PendingApprovalGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.broker.cancel(&self.request_id);
+            self.broker.cancel(&self.request_id, "cancelled");
         }
     }
 }
@@ -521,7 +540,7 @@ fn substitute_str(
     Some(out)
 }
 
-fn redact_mcp_error(redactor: &DlpRedactor, err: McpError) -> McpError {
+pub(crate) fn redact_mcp_error(redactor: &DlpRedactor, err: McpError) -> McpError {
     match err {
         McpError::UpstreamRpc { code, message } => McpError::UpstreamRpc {
             code,
@@ -565,6 +584,26 @@ impl fmt::Debug for SecretProxyMiddleware {
             .field("keepalive_interval", &self.keepalive_interval)
             .finish()
     }
+}
+
+fn resolve_allowed_policies<'a>(
+    keys: &[String],
+    config: &'a Config,
+    profile: &ProfileConfig,
+    ctx: &ToolCallContext,
+) -> Option<Vec<&'a UserSecretPolicy>> {
+    if !profile.expose_user_secrets {
+        return None;
+    }
+    let mut resolved = Vec::with_capacity(keys.len());
+    for key in keys {
+        let policy = config.user_secrets.get(key)?;
+        if !matches_canonical_tool(&policy.allowed_tools, &ctx.server_id, &ctx.upstream_tool) {
+            return None;
+        }
+        resolved.push(policy);
+    }
+    Some(resolved)
 }
 
 impl SecretProxyMiddleware {
@@ -626,7 +665,7 @@ impl SecretProxyMiddleware {
         config: &Config,
         profile: &ProfileConfig,
         arguments: &Value,
-        mut on_wait_tick: T,
+        on_wait_tick: T,
         invoke: F,
     ) -> Result<Value, McpError>
     where
@@ -635,42 +674,55 @@ impl SecretProxyMiddleware {
         T: FnMut() -> TFut,
         TFut: Future<Output = ()>,
     {
+        self.execute_with_blind_injection_live(
+            ctx,
+            config,
+            profile,
+            arguments,
+            || Ok(None),
+            on_wait_tick,
+            |_live_cfg, injected| invoke(injected),
+        )
+        .await
+    }
+
+    /// Executes a tool call through the 4-gate Blind Secret Injection pipeline,
+    /// calling `revalidate_live` right after Gate 2 approval wait and before
+    /// reading secrets from the vault so policy changes during approval fail closed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_with_blind_injection_live<R, F, Fut, T, TFut>(
+        &self,
+        ctx: &ToolCallContext,
+        config: &Config,
+        profile: &ProfileConfig,
+        arguments: &Value,
+        revalidate_live: R,
+        mut on_wait_tick: T,
+        invoke: F,
+    ) -> Result<Value, McpError>
+    where
+        R: FnOnce() -> Result<Option<(Config, ProfileConfig)>, McpError>,
+        F: FnOnce(Option<Config>, ZeroizingJson) -> Fut,
+        Fut: Future<Output = Result<Value, McpError>>,
+        T: FnMut() -> TFut,
+        TFut: Future<Output = ()>,
+    {
         let keys = extract_placeholders(arguments);
         if keys.is_empty() {
-            return invoke(ZeroizingJson::new(arguments.clone())).await;
+            return invoke(None, ZeroizingJson::new(arguments.clone())).await;
         }
 
         // Gate 1: Policy Gate (deny-by-default)
-        let mut resolved_policies = Vec::with_capacity(keys.len());
-        let mut policy_allowed = profile.expose_user_secrets;
-        if policy_allowed {
-            for key in &keys {
-                match config.user_secrets.get(key) {
-                    Some(policy)
-                        if matches_canonical_tool(
-                            &policy.allowed_tools,
-                            &ctx.server_id,
-                            &ctx.upstream_tool,
-                        ) =>
-                    {
-                        resolved_policies.push(policy);
-                    }
-                    _ => {
-                        policy_allowed = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if !policy_allowed {
+        let Some(resolved_policies) = resolve_allowed_policies(&keys, config, profile, ctx) else {
             self.record_audit(ctx, keys, AuditOutcome::DeniedPolicy);
             return Err(McpError::PolicyDenied(format!(
                 "secret injection denied by policy for '{}:{}'",
                 ctx.server_id, ctx.upstream_tool
             )));
-        }
+        };
 
         // Gate 2: Human-in-the-loop Gate
+        let mut block_images = resolved_policies.iter().any(|p| p.block_images);
         let needs_approval = {
             let grants = self
                 .session_grants
@@ -686,6 +738,7 @@ impl SecretProxyMiddleware {
                 })
         };
 
+        let mut live_config: Option<Config> = None;
         if needs_approval {
             let timeout = self
                 .timeout_override
@@ -705,6 +758,7 @@ impl SecretProxyMiddleware {
                 arguments_preview: arguments.clone(),
                 secret_keys: keys.clone(),
                 expires_at_unix: unix_now().saturating_add(timeout.as_secs()),
+                approval_url: None,
             };
 
             let mut rx = self.approvals.register(dto);
@@ -749,14 +803,14 @@ impl SecretProxyMiddleware {
                     decision
                 }
                 WaitStep::Decision(Err(_)) => {
-                    guard.cancel_now();
+                    guard.cancel_now("channel_closed");
                     self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
                     return Err(McpError::ApprovalDenied(
                         "approval request cancelled".into(),
                     ));
                 }
                 WaitStep::TimedOut => {
-                    guard.cancel_now();
+                    guard.cancel_now("timed_out");
                     self.record_audit(ctx, keys, AuditOutcome::TimedOut);
                     return Err(McpError::ApprovalDenied(format!(
                         "secret injection approval timed out after {}s",
@@ -765,25 +819,62 @@ impl SecretProxyMiddleware {
                 }
             };
 
-            match decision {
-                ApprovalDecision::Deny => {
-                    self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
-                    return Err(McpError::ApprovalDenied(
-                        "secret injection denied by user".into(),
-                    ));
+            if decision == ApprovalDecision::Deny {
+                self.record_audit(ctx, keys, AuditOutcome::DeniedUser);
+                return Err(McpError::ApprovalDenied(
+                    "secret injection denied by user".into(),
+                ));
+            }
+
+            // Re-validate live policy right after Gate 2 wait and before store.get(...).
+            let revalidated = match revalidate_live() {
+                Ok(revalidated) => revalidated,
+                Err(err) => {
+                    self.record_audit(ctx, keys, AuditOutcome::DeniedPolicy);
+                    let denied = match err {
+                        McpError::PolicyDenied(_) => err,
+                        other => McpError::PolicyDenied(other.to_string()),
+                    };
+                    return Err(denied);
                 }
-                ApprovalDecision::ApproveOnce => {}
-                ApprovalDecision::ApproveSession => {
-                    let mut grants = self
-                        .session_grants
-                        .lock()
-                        .map_err(|_| McpError::Protocol("session grants lock poisoned".into()))?;
-                    let session_set = grants.entry(ctx.session_id.clone()).or_default();
-                    for (key, policy) in keys.iter().zip(resolved_policies.iter()) {
-                        if policy.approval == ApprovalMode::Session {
-                            session_set.insert(key.clone());
-                        }
-                    }
+            };
+
+            let session_grant_keys: Vec<String> = if let Some((new_cfg, new_profile)) = revalidated
+            {
+                let Some(live_policies) =
+                    resolve_allowed_policies(&keys, &new_cfg, &new_profile, ctx)
+                else {
+                    self.record_audit(ctx, keys, AuditOutcome::DeniedPolicy);
+                    return Err(McpError::PolicyDenied(format!(
+                        "secret injection denied by live policy change for '{}:{}'",
+                        ctx.server_id, ctx.upstream_tool
+                    )));
+                };
+                block_images = live_policies.iter().any(|p| p.block_images);
+                let grant_keys = keys
+                    .iter()
+                    .zip(live_policies.iter())
+                    .filter(|(_, p)| p.approval == ApprovalMode::Session)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                live_config = Some(new_cfg);
+                grant_keys
+            } else {
+                keys.iter()
+                    .zip(resolved_policies.iter())
+                    .filter(|(_, p)| p.approval == ApprovalMode::Session)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            };
+
+            if decision == ApprovalDecision::ApproveSession {
+                let mut grants = self
+                    .session_grants
+                    .lock()
+                    .map_err(|_| McpError::Protocol("session grants lock poisoned".into()))?;
+                let session_set = grants.entry(ctx.session_id.clone()).or_default();
+                for key in session_grant_keys {
+                    session_set.insert(key);
                 }
             }
         }
@@ -795,7 +886,6 @@ impl SecretProxyMiddleware {
             secrets.push((key.clone(), value));
         }
 
-        let block_images = resolved_policies.iter().any(|p| p.block_images);
         let redactor = DlpRedactor::from_secrets(&secrets);
 
         let mut injected = ZeroizingJson::new(arguments.clone());
@@ -803,7 +893,7 @@ impl SecretProxyMiddleware {
         drop(secrets);
 
         self.record_audit(ctx, keys, AuditOutcome::Approved);
-        let upstream_result = invoke(injected).await;
+        let upstream_result = invoke(live_config, injected).await;
 
         // Gate 4: Outbound DLP Redaction & Image Stripping
         match upstream_result {
@@ -1598,5 +1688,262 @@ mod tests {
         assert_eq!(dbg, "<ZeroizingJson>");
         assert!(!dbg.contains("super-secret-value-xyz"));
         assert!(!dbg.contains("another-secret-abc"));
+    }
+
+    #[tokio::test]
+    async fn approval_cancelled_event_is_emitted_on_timeout_and_cancellation() {
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new("4111-cancel-test".into()),
+            )
+            .unwrap();
+
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let approvals = Arc::new(ApprovalBroker::new().with_event_sender(events_tx));
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = SecretProxyMiddleware::new(store, approvals.clone(), audit)
+            .with_timeout_override(Duration::from_millis(35))
+            .with_keepalive_interval(Duration::from_millis(100));
+        let (cfg, profile) = base_config();
+        let ctx = make_ctx("playwright", "fill");
+        let args = json!({ "value": "{{vault:CARD_NUM}}" });
+
+        // 1. Timeout emits ApprovalRequested followed by ApprovalCancelled { reason: "timed_out" }
+        let timeout_err = mw
+            .execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |_| async { Ok(json!({})) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(timeout_err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+
+        let evt1 = events_rx.recv().await.unwrap();
+        let req_id_1 = match evt1 {
+            DaemonEvent::ApprovalRequested(dto) => dto.request_id,
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        };
+        let evt2 = events_rx.recv().await.unwrap();
+        assert_eq!(
+            evt2,
+            DaemonEvent::ApprovalCancelled {
+                request_id: req_id_1,
+                reason: "timed_out".to_string(),
+            }
+        );
+
+        // 2. Explicit broker cancellation emits ApprovalCancelled { reason: "cancelled" }
+        //    and causes the waiter to fail with channel_closed (without double-emitting).
+        let mw_long = mw.with_timeout_override(Duration::from_secs(5));
+        let mw_arc = Arc::new(mw_long);
+        let mw_bg = Arc::clone(&mw_arc);
+        let cfg_bg = cfg.clone();
+        let profile_bg = profile.clone();
+        let ctx_bg = ctx.clone();
+        let args_bg = args.clone();
+        let call_handle = tokio::spawn(async move {
+            mw_bg
+                .execute_with_blind_injection(
+                    &ctx_bg,
+                    &cfg_bg,
+                    &profile_bg,
+                    &args_bg,
+                    || async {},
+                    |_| async { Ok(json!({})) },
+                )
+                .await
+        });
+
+        let evt3 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let req_id_2 = match evt3 {
+            DaemonEvent::ApprovalRequested(dto) => dto.request_id,
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        };
+
+        assert!(approvals.cancel(&req_id_2, "cancelled"));
+        // Second cancel for already-removed id returns false and emits nothing
+        assert!(!approvals.cancel(&req_id_2, "duplicate"));
+
+        let evt4 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            evt4,
+            DaemonEvent::ApprovalCancelled {
+                request_id: req_id_2,
+                reason: "cancelled".to_string(),
+            }
+        );
+        assert!(events_rx.try_recv().is_err());
+
+        let call_err = call_handle.await.unwrap().unwrap_err();
+        assert_eq!(call_err.json_rpc_code(), RPC_ERR_APPROVAL_DENIED);
+
+        // 3. Dropping an awaiting future while pending emits ApprovalCancelled { reason: "cancelled" }
+        {
+            let fut = mw_arc.execute_with_blind_injection(
+                &ctx,
+                &cfg,
+                &profile,
+                &args,
+                || async {},
+                |_| async { Ok(json!({})) },
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("should stay pending"),
+                _ = async {
+                    while approvals.pending_requests().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        }
+        let evt5 = events_rx.recv().await.unwrap();
+        let req_id_3 = match evt5 {
+            DaemonEvent::ApprovalRequested(dto) => dto.request_id,
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        };
+        let evt6 = events_rx.recv().await.unwrap();
+        assert_eq!(
+            evt6,
+            DaemonEvent::ApprovalCancelled {
+                request_id: req_id_3,
+                reason: "cancelled".to_string(),
+            }
+        );
+    }
+
+    #[derive(Debug)]
+    struct CountingSecretStore {
+        inner: InMemorySecretStore,
+        get_calls: AtomicUsize,
+    }
+
+    impl SecretStore for CountingSecretStore {
+        fn is_unlocked(&self) -> bool {
+            self.inner.is_unlocked()
+        }
+        fn get(
+            &self,
+            ns: SecretNamespace,
+            key: &str,
+        ) -> Result<Zeroizing<String>, vaulty_vault::VaultError> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(ns, key)
+        }
+        fn set(
+            &self,
+            ns: SecretNamespace,
+            key: &str,
+            value: Zeroizing<String>,
+        ) -> Result<(), vaulty_vault::VaultError> {
+            self.inner.set(ns, key, value)
+        }
+        fn delete(&self, ns: SecretNamespace, key: &str) -> Result<bool, vaulty_vault::VaultError> {
+            self.inner.delete(ns, key)
+        }
+        fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, vaulty_vault::VaultError> {
+            self.inner.list_keys(ns)
+        }
+        fn get_oauth_signing_seed(
+            &self,
+        ) -> Result<Option<Zeroizing<[u8; 32]>>, vaulty_vault::VaultError> {
+            self.inner.get_oauth_signing_seed()
+        }
+        fn get_or_create_oauth_signing_seed(
+            &self,
+        ) -> Result<Zeroizing<[u8; 32]>, vaulty_vault::VaultError> {
+            self.inner.get_or_create_oauth_signing_seed()
+        }
+    }
+
+    #[tokio::test]
+    async fn gate3_rechecks_live_policy_after_approval_wait_and_blocks_before_store_get() {
+        let (cfg, profile) = base_config();
+        let inner = InMemorySecretStore::unlocked();
+        inner
+            .set(
+                SecretNamespace::User,
+                "CARD_NUM",
+                Zeroizing::new("4111-1111-1111-1111".into()),
+            )
+            .unwrap();
+        let store = Arc::new(CountingSecretStore {
+            inner,
+            get_calls: AtomicUsize::new(0),
+        });
+        let approvals = Arc::new(ApprovalBroker::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let mw = Arc::new(SecretProxyMiddleware::new(
+            Arc::clone(&store) as Arc<dyn SecretStore>,
+            Arc::clone(&approvals),
+            Arc::clone(&audit) as Arc<dyn AuditSink>,
+        ));
+
+        let live_state = Arc::new(Mutex::new((cfg.clone(), profile.clone())));
+        let live_for_recheck = Arc::clone(&live_state);
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let invoked_clone = Arc::clone(&invoked);
+
+        let mw_task = Arc::clone(&mw);
+        let ctx = make_ctx("playwright", "fill");
+        let args = json!({ "value": "{{vault:CARD_NUM}}" });
+        let call_handle = tokio::spawn(async move {
+            mw_task
+                .execute_with_blind_injection_live(
+                    &ctx,
+                    &cfg,
+                    &profile,
+                    &args,
+                    move || Ok(Some(live_for_recheck.lock().unwrap().clone())),
+                    || async {},
+                    move |_live_cfg, _injected| {
+                        let invoked = Arc::clone(&invoked_clone);
+                        async move {
+                            invoked.fetch_add(1, Ordering::SeqCst);
+                            Ok(json!({ "ok": true }))
+                        }
+                    },
+                )
+                .await
+        });
+
+        let req_id = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(req) = approvals.pending_requests().into_iter().next() {
+                    return req.request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Simulate policy reload disabling expose_user_secrets during Gate 2 wait.
+        {
+            let mut guard = live_state.lock().unwrap();
+            guard.1.expose_user_secrets = false;
+        }
+        assert!(approvals.resolve(&req_id, ApprovalDecision::ApproveOnce));
+
+        let err = call_handle.await.unwrap().unwrap_err();
+        assert_eq!(err.json_rpc_code(), RPC_ERR_POLICY_DENIED);
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+        let records = audit.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, AuditOutcome::DeniedPolicy);
     }
 }

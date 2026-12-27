@@ -44,6 +44,7 @@ pub trait SecretStore: Send + Sync {
     ) -> Result<(), VaultError>;
     fn delete(&self, ns: SecretNamespace, key: &str) -> Result<bool, VaultError>;
     fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError>;
+    fn get_oauth_signing_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError>;
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError>;
 }
 
@@ -116,6 +117,12 @@ impl SecretStore for InMemorySecretStore {
         Ok(namespace_map(payload, ns).keys().cloned().collect())
     }
 
+    fn get_oauth_signing_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        let guard = self.inner.read().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_ref().ok_or(VaultError::Locked)?;
+        extract_seed(payload)
+    }
+
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
         let payload = guard.as_mut().ok_or(VaultError::Locked)?;
@@ -140,21 +147,28 @@ fn namespace_map_mut(
     }
 }
 
+fn extract_seed(payload: &VaultPayload) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+    let Some(b64) = &payload.oauth_signing_seed_b64 else {
+        return Ok(None);
+    };
+    let bytes = Zeroizing::new(
+        STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|e| VaultError::InvalidEnvelope(format!("bad oauth seed: {e}")))?,
+    );
+    if bytes.len() != 32 {
+        return Err(VaultError::InvalidEnvelope(
+            "invalid oauth seed length".into(),
+        ));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&bytes);
+    Ok(Some(out))
+}
+
 fn extract_or_init_seed(payload: &mut VaultPayload) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    if let Some(b64) = &payload.oauth_signing_seed_b64 {
-        let bytes = Zeroizing::new(
-            STANDARD
-                .decode(b64.as_bytes())
-                .map_err(|e| VaultError::InvalidEnvelope(format!("bad oauth seed: {e}")))?,
-        );
-        if bytes.len() != 32 {
-            return Err(VaultError::InvalidEnvelope(
-                "invalid oauth seed length".into(),
-            ));
-        }
-        let mut out = Zeroizing::new([0u8; 32]);
-        out.copy_from_slice(&bytes);
-        return Ok(out);
+    if let Some(seed) = extract_seed(payload)? {
+        return Ok(seed);
     }
     let seed = generate_random_32();
     payload.oauth_signing_seed_b64 = Some(STANDARD.encode(seed.as_slice()));
@@ -409,6 +423,18 @@ impl SecretStore for FileVaultStore {
             .keys()
             .cloned()
             .collect())
+    }
+
+    fn get_oauth_signing_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        let guard = self.state.read().map_err(|_| VaultError::Locked)?;
+        let unlocked = guard.as_ref().ok_or(VaultError::Locked)?;
+        let timeout = self.auto_lock.read().ok().and_then(|g| *g);
+        if let Some(limit) = timeout {
+            if unlocked.last_activity.elapsed() >= limit {
+                return Err(VaultError::Locked);
+            }
+        }
+        extract_seed(&unlocked.payload)
     }
 
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
@@ -820,5 +846,47 @@ mod tests {
 
         // Debug formatting must not have triggered auto-lock mutation.
         assert!(store.state.read().unwrap().is_some());
+    }
+
+    #[test]
+    fn get_oauth_signing_seed_is_read_only_and_does_not_create_seed_or_reset_activity() {
+        let mem = InMemorySecretStore::unlocked();
+        assert!(mem.get_oauth_signing_seed().unwrap().is_none());
+        let mem_seed = mem.get_or_create_oauth_signing_seed().unwrap();
+        assert_eq!(
+            mem.get_oauth_signing_seed().unwrap().unwrap().as_slice(),
+            mem_seed.as_slice()
+        );
+        mem.lock();
+        assert!(matches!(
+            mem.get_oauth_signing_seed(),
+            Err(VaultError::Locked)
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keyring = Arc::new(MockKeyring::default());
+        let store = FileVaultStore::new(vault_path, keyring);
+        store.init_keyring().unwrap();
+
+        assert!(store.get_oauth_signing_seed().unwrap().is_none());
+        let created = store.get_or_create_oauth_signing_seed().unwrap();
+        assert_eq!(
+            store.get_oauth_signing_seed().unwrap().unwrap().as_slice(),
+            created.as_slice()
+        );
+
+        let before = store.state.read().unwrap().as_ref().unwrap().last_activity;
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(store.get_oauth_signing_seed().unwrap().is_some());
+        let after = store.state.read().unwrap().as_ref().unwrap().last_activity;
+        assert_eq!(before, after);
+
+        store.set_auto_lock(Some(Duration::from_nanos(1)));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(matches!(
+            store.get_oauth_signing_seed(),
+            Err(VaultError::Locked)
+        ));
     }
 }

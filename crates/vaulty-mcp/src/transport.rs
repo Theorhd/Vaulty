@@ -19,12 +19,16 @@ use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
 use vaulty_core::config::{ServerConfig, TransportKind};
 use vaulty_core::ipc::{DaemonEvent, LogEntryDto};
-use vaulty_vault::resolver::{collect_infra_references, resolve_infra_map};
+use vaulty_vault::resolver::{collect_infra_references, resolve_infra_map, resolve_infra_string};
 use vaulty_vault::{SecretNamespace, SecretStore};
 use zeroize::Zeroizing;
 
 use crate::dlp::DlpRedactor;
-use crate::protocol::{JsonRpcId, JsonRpcResponse, JSONRPC_VERSION, MCP_PROTOCOL_VERSION};
+use crate::error::RPC_ERR_METHOD_NOT_FOUND;
+use crate::protocol::{
+    JsonRpcError, JsonRpcId, JsonRpcResponse, McpRoot, JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
+};
+use crate::secret_proxy::redact_mcp_error;
 use crate::McpError;
 
 const STDIO_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -44,11 +48,13 @@ pub trait UpstreamTransport: Send + Sync + fmt::Debug {
 
 #[async_trait]
 pub trait TransportFactory: Send + Sync + fmt::Debug {
+    #[allow(clippy::too_many_arguments)]
     async fn connect(
         &self,
         server_id: &str,
         config: &ServerConfig,
         cwd: Option<&Path>,
+        roots: &[McpRoot],
         store: &dyn SecretStore,
         events_tx: broadcast::Sender<DaemonEvent>,
         list_changed_tx: broadcast::Sender<String>,
@@ -237,12 +243,27 @@ enum ParsedFrame {
         id: i64,
         result: Result<Value, McpError>,
     },
+    Request {
+        id: JsonRpcId,
+        method: String,
+    },
     ListChangedNotification,
     Ignored,
 }
 
 fn parse_jsonrpc_frame(raw: &str) -> Result<ParsedFrame, serde_json::Error> {
     let val: Value = serde_json::from_str(raw)?;
+
+    if let (Some(id_val), Some(method)) = (val.get("id"), val.get("method").and_then(Value::as_str))
+    {
+        if let Ok(id) = serde_json::from_value::<JsonRpcId>(id_val.clone()) {
+            return Ok(ParsedFrame::Request {
+                id,
+                method: method.to_string(),
+            });
+        }
+        return Ok(ParsedFrame::Ignored);
+    }
 
     if val.get("id").is_some() && val.get("method").is_none() {
         let resp: JsonRpcResponse = serde_json::from_value(val)?;
@@ -286,7 +307,7 @@ fn dispatch_jsonrpc_frame(
         Ok(ParsedFrame::ListChangedNotification) => {
             let _ = list_changed_tx.send(server_id.to_string());
         }
-        Ok(ParsedFrame::Ignored) => {}
+        Ok(ParsedFrame::Request { .. } | ParsedFrame::Ignored) => {}
         Err(err) => {
             tracing::debug!(
                 server = %server_id,
@@ -296,6 +317,56 @@ fn dispatch_jsonrpc_frame(
             );
         }
     }
+}
+
+fn build_upstream_request_reply(
+    id: JsonRpcId,
+    method: &str,
+    roots: &[McpRoot],
+) -> Result<Zeroizing<Vec<u8>>, McpError> {
+    let response = if method == "roots/list" {
+        JsonRpcResponse::ok(id, serde_json::json!({ "roots": roots }))
+    } else {
+        JsonRpcResponse::err(
+            Some(id),
+            JsonRpcError {
+                code: RPC_ERR_METHOD_NOT_FOUND,
+                message: format!("method not found: {method}"),
+                data: None,
+            },
+        )
+    };
+    serde_json::to_vec(&response)
+        .map(Zeroizing::new)
+        .map_err(|e| McpError::Protocol(format!("failed to serialize JSON-RPC response: {e}")))
+}
+
+async fn write_stdin_bytes(
+    stdin: &AsyncMutex<Option<ChildStdin>>,
+    server_id: &str,
+    mut payload: Zeroizing<Vec<u8>>,
+) -> Result<(), McpError> {
+    payload.push(b'\n');
+    let mut stdin_guard = stdin.lock().await;
+    let write_res = match stdin_guard.as_mut() {
+        Some(stdin) => {
+            let res = stdin.write_all(&payload).await;
+            if res.is_ok() {
+                stdin.flush().await
+            } else {
+                res
+            }
+        }
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "stdin closed",
+        )),
+    };
+    drop(payload);
+    write_res.map_err(|err| McpError::UpstreamUnavailable {
+        server: server_id.to_string(),
+        message: format!("failed to write to upstream stdin: {err}"),
+    })
 }
 
 fn now_unix_secs() -> u64 {
@@ -329,16 +400,39 @@ fn build_sensitive_headers(
     Ok(headers)
 }
 
-fn parse_server_url(server_id: &str, config: &ServerConfig) -> Result<reqwest::Url, McpError> {
+fn build_infra_redactor<'a>(
+    store: &dyn SecretStore,
+    inputs: impl IntoIterator<Item = &'a str>,
+) -> Result<DlpRedactor, McpError> {
+    let mut seen_keys = HashSet::new();
+    let mut secret_pairs: Vec<(String, Zeroizing<String>)> = Vec::new();
+    for raw_val in inputs {
+        for key in collect_infra_references(raw_val)? {
+            if seen_keys.insert(key.clone()) {
+                let value = store.get(SecretNamespace::Infra, &key)?;
+                secret_pairs.push((key, value));
+            }
+        }
+    }
+    let redactor = DlpRedactor::from_secrets(&secret_pairs);
+    drop(secret_pairs);
+    Ok(redactor)
+}
+
+fn parse_server_url(
+    server_id: &str,
+    config: &ServerConfig,
+    store: &dyn SecretStore,
+) -> Result<reqwest::Url, McpError> {
     let raw = config
         .url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| McpError::Transport(format!("server '{server_id}' missing url")))?;
-    reqwest::Url::parse(raw).map_err(|e| {
-        McpError::Transport(format!("invalid url '{raw}' for server '{server_id}': {e}"))
-    })
+    let resolved = resolve_infra_string(store, raw)?;
+    reqwest::Url::parse(resolved.as_str())
+        .map_err(|e| McpError::Transport(format!("invalid url for server '{server_id}': {e}")))
 }
 
 fn validate_redirect(
@@ -495,10 +589,12 @@ impl fmt::Debug for StdioTransport {
 }
 
 impl StdioTransport {
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         server_id: &str,
         config: &ServerConfig,
         cwd: Option<&Path>,
+        roots: &[McpRoot],
         store: &dyn SecretStore,
         events_tx: broadcast::Sender<DaemonEvent>,
         list_changed_tx: broadcast::Sender<String>,
@@ -513,18 +609,19 @@ impl StdioTransport {
             })?;
 
         let resolved_env = resolve_infra_map(store, &config.env)?;
-        let mut seen_keys = HashSet::new();
-        let mut secret_pairs: Vec<(String, Zeroizing<String>)> = Vec::new();
-        for raw_val in config.env.values() {
-            for key in collect_infra_references(raw_val)? {
-                if seen_keys.insert(key.clone()) {
-                    let value = store.get(SecretNamespace::Infra, &key)?;
-                    secret_pairs.push((key, value));
-                }
-            }
-        }
-        let redactor = Arc::new(DlpRedactor::from_secrets(&secret_pairs));
-        drop(secret_pairs);
+        let resolved_args: Vec<Zeroizing<String>> = config
+            .args
+            .iter()
+            .map(|arg| resolve_infra_string(store, arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let redactor = Arc::new(build_infra_redactor(
+            store,
+            config
+                .env
+                .values()
+                .map(String::as_str)
+                .chain(config.args.iter().map(String::as_str)),
+        )?);
 
         let current_path = resolved_env
             .get("PATH")
@@ -534,7 +631,7 @@ impl StdioTransport {
         let program = resolve_command(command, &enriched_path);
 
         let mut cmd = tokio::process::Command::new(&program);
-        cmd.args(&config.args);
+        cmd.args(resolved_args.iter().map(|s| s.as_str()));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -553,11 +650,12 @@ impl StdioTransport {
         }
 
         let mut child = cmd.spawn().map_err(|err| {
-            McpError::Transport(format!(
+            McpError::Transport(redactor.redact_str(&format!(
                 "failed to spawn stdio server '{server_id}' ({}): {err}",
                 program.display()
-            ))
+            )))
         })?;
+        drop(resolved_args);
         drop(resolved_env);
 
         let stdin = child.stdin.take().ok_or_else(|| {
@@ -572,11 +670,15 @@ impl StdioTransport {
 
         let alive = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+        let stdin_arc = Arc::new(AsyncMutex::new(Some(stdin)));
+        let roots_arc = Arc::new(roots.to_vec());
 
         let stdout_task = {
             let server_id = server_id.to_string();
             let pending = Arc::clone(&pending);
             let alive = Arc::clone(&alive);
+            let stdin_reply = Arc::clone(&stdin_arc);
+            let roots_reply = Arc::clone(&roots_arc);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 let reason = loop {
@@ -585,7 +687,53 @@ impl StdioTransport {
                             if line.trim().is_empty() {
                                 continue;
                             }
-                            dispatch_jsonrpc_frame(&server_id, &line, &pending, &list_changed_tx);
+                            match parse_jsonrpc_frame(&line) {
+                                Ok(ParsedFrame::Response { id, result }) => {
+                                    let sender = lock_unpoisoned(&pending).remove(&id);
+                                    if let Some(tx) = sender {
+                                        let _ = tx.send(result);
+                                    }
+                                }
+                                Ok(ParsedFrame::ListChangedNotification) => {
+                                    let _ = list_changed_tx.send(server_id.clone());
+                                }
+                                Ok(ParsedFrame::Request { id, method }) => {
+                                    match build_upstream_request_reply(id, &method, &roots_reply) {
+                                        Ok(payload) => {
+                                            let stdin_tx = Arc::clone(&stdin_reply);
+                                            let srv = server_id.clone();
+                                            tokio::spawn(async move {
+                                                if let Err(err) =
+                                                    write_stdin_bytes(&stdin_tx, &srv, payload)
+                                                        .await
+                                                {
+                                                    tracing::debug!(
+                                                        server = %srv,
+                                                        error = %err,
+                                                        "failed replying to upstream request"
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                server = %server_id,
+                                                error = %err,
+                                                "failed building reply to upstream request"
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(ParsedFrame::Ignored) => {}
+                                Err(err) => {
+                                    tracing::debug!(
+                                        server = %server_id,
+                                        error = %err,
+                                        bytes = line.len(),
+                                        "ignoring non-JSON-RPC line from upstream"
+                                    );
+                                }
+                            }
                         }
                         Ok(None) => break "upstream stdout reached EOF".to_string(),
                         Err(err) => break format!("upstream stdout read error: {err}"),
@@ -632,7 +780,7 @@ impl StdioTransport {
 
         Ok(Self {
             server_id: server_id.to_string(),
-            stdin: Arc::new(AsyncMutex::new(Some(stdin))),
+            stdin: stdin_arc,
             child: Arc::new(AsyncMutex::new(Some(child))),
             pending,
             alive,
@@ -641,28 +789,8 @@ impl StdioTransport {
         })
     }
 
-    async fn write_stdin_line(&self, mut payload: Zeroizing<Vec<u8>>) -> Result<(), McpError> {
-        payload.push(b'\n');
-        let mut stdin_guard = self.stdin.lock().await;
-        let write_res = match stdin_guard.as_mut() {
-            Some(stdin) => {
-                let res = stdin.write_all(&payload).await;
-                if res.is_ok() {
-                    stdin.flush().await
-                } else {
-                    res
-                }
-            }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "stdin closed",
-            )),
-        };
-        drop(payload);
-        write_res.map_err(|err| McpError::UpstreamUnavailable {
-            server: self.server_id.clone(),
-            message: format!("failed to write to upstream stdin: {err}"),
-        })
+    async fn write_stdin_line(&self, payload: Zeroizing<Vec<u8>>) -> Result<(), McpError> {
+        write_stdin_bytes(&self.stdin, &self.server_id, payload).await
     }
 }
 
@@ -749,6 +877,7 @@ pub struct StreamableHttpTransport {
     url: reqwest::Url,
     client: reqwest::Client,
     headers: HeaderMap,
+    redactor: DlpRedactor,
     session_id: Arc<RwLock<Option<String>>>,
     list_changed_tx: broadcast::Sender<String>,
     alive: Arc<AtomicBool>,
@@ -759,7 +888,7 @@ impl fmt::Debug for StreamableHttpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamableHttpTransport")
             .field("server_id", &self.server_id)
-            .field("url", &self.url.as_str())
+            .field("url", &self.redactor.redact_str(self.url.as_str()))
             .field("alive", &self.alive.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -769,11 +898,20 @@ impl StreamableHttpTransport {
     pub fn connect(
         server_id: &str,
         config: &ServerConfig,
+        _roots: &[McpRoot],
         store: &dyn SecretStore,
         list_changed_tx: broadcast::Sender<String>,
     ) -> Result<Self, McpError> {
-        let url = parse_server_url(server_id, config)?;
+        let url = parse_server_url(server_id, config, store)?;
         let headers = build_sensitive_headers(server_id, config, store)?;
+        let redactor = build_infra_redactor(
+            store,
+            config
+                .url
+                .as_deref()
+                .into_iter()
+                .chain(config.headers.values().map(String::as_str)),
+        )?;
         let client = build_http_client(server_id)?;
 
         Ok(Self {
@@ -781,6 +919,7 @@ impl StreamableHttpTransport {
             url,
             client,
             headers,
+            redactor,
             session_id: Arc::new(RwLock::new(None)),
             list_changed_tx,
             alive: Arc::new(AtomicBool::new(true)),
@@ -833,10 +972,10 @@ impl StreamableHttpTransport {
                 Ok(None)
             }
             Ok(_) => Ok(None),
-            Err(err) => Err(McpError::Protocol(format!(
+            Err(err) => Err(McpError::Protocol(self.redactor.redact_str(&format!(
                 "invalid JSON-RPC SSE payload from '{}': {err}",
                 self.server_id
-            ))),
+            )))),
         }
     }
 }
@@ -855,7 +994,10 @@ impl UpstreamTransport for StreamableHttpTransport {
         let payload = serialize_request(&JsonRpcId::Number(id), method, params)?;
         let req = self.build_post(payload).await;
         let mut resp = req.send().await.map_err(|e| {
-            McpError::Transport(format!("HTTP request to '{}' failed: {e}", self.server_id))
+            McpError::Transport(
+                self.redactor
+                    .redact_str(&format!("HTTP request to '{}' failed: {e}", self.server_id)),
+            )
         })?;
 
         self.capture_session_id(&resp).await;
@@ -863,8 +1005,9 @@ impl UpstreamTransport for StreamableHttpTransport {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            let redacted = self.redactor.redact_str(&body);
             return Err(McpError::Transport(format!(
-                "HTTP {status} from '{}': {body}",
+                "HTTP {status} from '{}': {redacted}",
                 self.server_id
             )));
         }
@@ -879,10 +1022,10 @@ impl UpstreamTransport for StreamableHttpTransport {
         if is_sse {
             let mut decoder = SseDecoder::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                McpError::Transport(format!(
+                McpError::Transport(self.redactor.redact_str(&format!(
                     "HTTP SSE read error from '{}': {e}",
                     self.server_id
-                ))
+                )))
             })? {
                 for ev in decoder.push_chunk(&chunk)? {
                     if let Some(reply) = self.process_sse_event(id, &ev)? {
@@ -902,16 +1045,16 @@ impl UpstreamTransport for StreamableHttpTransport {
         }
 
         let bytes = resp.bytes().await.map_err(|e| {
-            McpError::Transport(format!(
+            McpError::Transport(self.redactor.redact_str(&format!(
                 "failed reading HTTP body from '{}': {e}",
                 self.server_id
-            ))
+            )))
         })?;
         let rpc: JsonRpcResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            McpError::Protocol(format!(
+            McpError::Protocol(self.redactor.redact_str(&format!(
                 "invalid JSON-RPC response from '{}': {e}",
                 self.server_id
-            ))
+            )))
         })?;
 
         match rpc.id {
@@ -928,7 +1071,7 @@ impl UpstreamTransport for StreamableHttpTransport {
         if let Some(err) = rpc.error {
             return Err(McpError::UpstreamRpc {
                 code: err.code,
-                message: err.message,
+                message: self.redactor.redact_str(&err.message),
             });
         }
         Ok(rpc.result.unwrap_or(Value::Null))
@@ -945,10 +1088,10 @@ impl UpstreamTransport for StreamableHttpTransport {
         let payload = serialize_notification(method, params)?;
         let req = self.build_post(payload).await;
         let resp = req.send().await.map_err(|e| {
-            McpError::Transport(format!(
+            McpError::Transport(self.redactor.redact_str(&format!(
                 "HTTP notification to '{}' failed: {e}",
                 self.server_id
-            ))
+            )))
         })?;
 
         self.capture_session_id(&resp).await;
@@ -961,8 +1104,9 @@ impl UpstreamTransport for StreamableHttpTransport {
             Ok(())
         } else {
             let body = resp.text().await.unwrap_or_default();
+            let redacted = self.redactor.redact_str(&body);
             Err(McpError::Transport(format!(
-                "HTTP notification to '{}' returned {status}: {body}",
+                "HTTP notification to '{}' returned {status}: {redacted}",
                 self.server_id
             )))
         }
@@ -983,6 +1127,7 @@ pub struct LegacySseTransport {
     post_url: reqwest::Url,
     client: reqwest::Client,
     headers: HeaderMap,
+    redactor: DlpRedactor,
     pending: PendingMap,
     alive: Arc<AtomicBool>,
     next_id: AtomicI64,
@@ -993,7 +1138,10 @@ impl fmt::Debug for LegacySseTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LegacySseTransport")
             .field("server_id", &self.server_id)
-            .field("post_url", &self.post_url.as_str())
+            .field(
+                "post_url",
+                &self.redactor.redact_str(self.post_url.as_str()),
+            )
             .field("alive", &self.alive.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -1003,6 +1151,7 @@ impl LegacySseTransport {
     pub async fn connect(
         server_id: &str,
         config: &ServerConfig,
+        _roots: &[McpRoot],
         store: &dyn SecretStore,
         list_changed_tx: broadcast::Sender<String>,
     ) -> Result<Self, McpError> {
@@ -1023,8 +1172,16 @@ impl LegacySseTransport {
         list_changed_tx: broadcast::Sender<String>,
         handshake_timeout: Duration,
     ) -> Result<Self, McpError> {
-        let base_url = parse_server_url(server_id, config)?;
+        let base_url = parse_server_url(server_id, config, store)?;
         let headers = build_sensitive_headers(server_id, config, store)?;
+        let redactor = build_infra_redactor(
+            store,
+            config
+                .url
+                .as_deref()
+                .into_iter()
+                .chain(config.headers.values().map(String::as_str)),
+        )?;
         let client = build_http_client(server_id)?;
         let deadline = tokio::time::Instant::now() + handshake_timeout;
 
@@ -1043,7 +1200,9 @@ impl LegacySseTransport {
             ))
         })?
         .map_err(|e| {
-            McpError::Transport(format!("SSE connect GET to '{server_id}' failed: {e}"))
+            McpError::Transport(
+                redactor.redact_str(&format!("SSE connect GET to '{server_id}' failed: {e}")),
+            )
         })?;
 
         let status = resp.status();
@@ -1053,8 +1212,9 @@ impl LegacySseTransport {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
+            let redacted = redactor.redact_str(&body);
             return Err(McpError::Transport(format!(
-                "SSE connect GET to '{server_id}' returned {status}: {body}"
+                "SSE connect GET to '{server_id}' returned {status}: {redacted}"
             )));
         }
 
@@ -1075,7 +1235,8 @@ impl LegacySseTransport {
             McpError::Transport(format!(
                 "timed out waiting for SSE 'endpoint' event from '{server_id}'"
             ))
-        })??;
+        })?
+        .map_err(|err| redact_mcp_error(&redactor, err))?;
 
         let alive = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
@@ -1127,6 +1288,7 @@ impl LegacySseTransport {
             post_url,
             client,
             headers,
+            redactor,
             pending,
             alive,
             next_id: AtomicI64::new(1),
@@ -1146,7 +1308,10 @@ impl LegacySseTransport {
             .send()
             .await
             .map_err(|e| {
-                McpError::Transport(format!("SSE POST to '{}' failed: {e}", self.server_id))
+                McpError::Transport(
+                    self.redactor
+                        .redact_str(&format!("SSE POST to '{}' failed: {e}", self.server_id)),
+                )
             })?;
 
         let status = resp.status();
@@ -1154,8 +1319,9 @@ impl LegacySseTransport {
             Ok(())
         } else {
             let body = resp.text().await.unwrap_or_default();
+            let redacted = self.redactor.redact_str(&body);
             Err(McpError::Transport(format!(
-                "SSE POST to '{}' returned {status}: {body}",
+                "SSE POST to '{}' returned {status}: {redacted}",
                 self.server_id
             )))
         }
@@ -1318,23 +1484,34 @@ impl TransportFactory for DefaultTransportFactory {
         server_id: &str,
         config: &ServerConfig,
         cwd: Option<&Path>,
+        roots: &[McpRoot],
         store: &dyn SecretStore,
         events_tx: broadcast::Sender<DaemonEvent>,
         list_changed_tx: broadcast::Sender<String>,
     ) -> Result<Arc<dyn UpstreamTransport>, McpError> {
         match config.transport {
             TransportKind::Stdio => Ok(Arc::new(
-                StdioTransport::connect(server_id, config, cwd, store, events_tx, list_changed_tx)
-                    .await?,
+                StdioTransport::connect(
+                    server_id,
+                    config,
+                    cwd,
+                    roots,
+                    store,
+                    events_tx,
+                    list_changed_tx,
+                )
+                .await?,
             )),
             TransportKind::Http => Ok(Arc::new(StreamableHttpTransport::connect(
                 server_id,
                 config,
+                roots,
                 store,
                 list_changed_tx,
             )?)),
             TransportKind::Sse => Ok(Arc::new(
-                LegacySseTransport::connect(server_id, config, store, list_changed_tx).await?,
+                LegacySseTransport::connect(server_id, config, roots, store, list_changed_tx)
+                    .await?,
             )),
         }
     }
@@ -1577,7 +1754,15 @@ mod tests {
 
         let factory = DefaultTransportFactory::new();
         let transport = factory
-            .connect("http_srv", &cfg, None, &store, events_tx, list_changed_tx)
+            .connect(
+                "http_srv",
+                &cfg,
+                None,
+                &[],
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
             .await
             .unwrap();
         assert!(transport.is_alive());
@@ -1672,7 +1857,15 @@ mod tests {
 
         let factory = DefaultTransportFactory::new();
         let transport = factory
-            .connect("sse_srv", &cfg, None, &store, events_tx, list_changed_tx)
+            .connect(
+                "sse_srv",
+                &cfg,
+                None,
+                &[],
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
             .await
             .unwrap();
         assert!(transport.is_alive());
@@ -1724,7 +1917,15 @@ mod tests {
 
         let factory = DefaultTransportFactory::new();
         let transport = factory
-            .connect("stdio_srv", &cfg, None, &store, events_tx, list_changed_tx)
+            .connect(
+                "stdio_srv",
+                &cfg,
+                None,
+                &[],
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
             .await
             .unwrap();
         assert!(transport.is_alive());
@@ -1914,7 +2115,8 @@ mod tests {
 
         let (list_changed_tx, _) = broadcast::channel(4);
         let transport =
-            StreamableHttpTransport::connect("redir_http", &cfg, &store, list_changed_tx).unwrap();
+            StreamableHttpTransport::connect("redir_http", &cfg, &[], &store, list_changed_tx)
+                .unwrap();
 
         let err = transport
             .request("tools/list", Some(&json!({})))
@@ -1970,10 +2172,17 @@ mod tests {
         let (events_tx, mut events_rx) = broadcast::channel(16);
         let (list_changed_tx, _) = broadcast::channel(4);
 
-        let transport =
-            StdioTransport::connect("stdio_dlp", &cfg, None, &store, events_tx, list_changed_tx)
-                .await
-                .unwrap();
+        let transport = StdioTransport::connect(
+            "stdio_dlp",
+            &cfg,
+            None,
+            &[],
+            &store,
+            events_tx,
+            list_changed_tx,
+        )
+        .await
+        .unwrap();
 
         let log_evt = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
             .await
@@ -2019,5 +2228,301 @@ mod tests {
         assert!(validate_redirect(&https_origin, &other_host, 1).is_err());
         assert!(validate_redirect(&https_origin, &other_port, 1).is_err());
         assert!(validate_redirect(&https_origin, &file_url, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn stdio_transport_responds_to_upstream_roots_list_and_unknown_requests() {
+        let store = InMemorySecretStore::unlocked();
+        let mut cfg = test_server_config(TransportKind::Stdio);
+        if cfg!(target_os = "windows") {
+            cfg.command = Some("cmd".into());
+            cfg.args = vec![
+                "/C".into(),
+                "set /p init_req= & echo {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"} & set /p r1= & echo {\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"} & set /p r2= & echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":%r1%,\"unknown_reply\":%r2%}}".into(),
+            ];
+        } else {
+            cfg.command = Some("/bin/sh".into());
+            cfg.args = vec![
+                "-c".into(),
+                "IFS= read -r init_req || exit 1; printf '{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"}\\n'; IFS= read -r r1 || exit 1; printf '{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"}\\n'; IFS= read -r r2 || exit 1; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":%s,\"unknown_reply\":%s}}\\n' \"$r1\" \"$r2\"".into(),
+            ];
+        }
+
+        let roots = vec![
+            McpRoot {
+                uri: "file:///workspace/alpha".to_string(),
+                name: Some("alpha".to_string()),
+            },
+            McpRoot {
+                uri: "file:///workspace/beta".to_string(),
+                name: None,
+            },
+        ];
+
+        let (events_tx, _) = broadcast::channel(8);
+        let (list_changed_tx, _) = broadcast::channel(8);
+        let factory = DefaultTransportFactory::new();
+        let transport = factory
+            .connect(
+                "roots_srv",
+                &cfg,
+                None,
+                &roots,
+                &store,
+                events_tx,
+                list_changed_tx,
+            )
+            .await
+            .unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            transport.request("initialize", Some(&json!({}))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(res["roots_reply"]["jsonrpc"], "2.0");
+        assert_eq!(res["roots_reply"]["id"], 7);
+        assert_eq!(
+            res["roots_reply"]["result"]["roots"],
+            json!([
+                { "uri": "file:///workspace/alpha", "name": "alpha" },
+                { "uri": "file:///workspace/beta" }
+            ])
+        );
+
+        assert_eq!(res["unknown_reply"]["jsonrpc"], "2.0");
+        assert_eq!(res["unknown_reply"]["id"], 8);
+        assert_eq!(
+            res["unknown_reply"]["error"]["code"],
+            RPC_ERR_METHOD_NOT_FOUND
+        );
+
+        transport.shutdown().await;
+    }
+
+    #[test]
+    fn parse_server_url_resolves_infra_secret_and_never_echoes_raw_url_on_error() {
+        let store = InMemorySecretStore::unlocked();
+        let secret = "url-super-secret-token-98765";
+        store
+            .set(
+                SecretNamespace::Infra,
+                "api_tok",
+                Zeroizing::new(secret.into()),
+            )
+            .unwrap();
+
+        let mut cfg = test_server_config(TransportKind::Http);
+        cfg.url = Some("https://example.com/mcp?token=secret://infra/api_tok".into());
+        let parsed = parse_server_url("demo", &cfg, &store).unwrap();
+        assert_eq!(parsed.query(), Some("token=url-super-secret-token-98765"));
+
+        // Invalid URL containing raw credentials must never echo the URL or secret.
+        let raw_bad = "https://user:raw-pass-leak-123@not a valid host/mcp";
+        cfg.url = Some(raw_bad.into());
+        let err = parse_server_url("demo", &cfg, &store).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("raw-pass-leak-123"), "leaked cred: {msg}");
+        assert!(!msg.contains(raw_bad), "leaked raw url: {msg}");
+
+        // Invalid URL after infra resolution must not echo the resolved secret either.
+        cfg.url = Some("https://user:secret://infra/api_tok@not a valid host/mcp".into());
+        let err = parse_server_url("demo", &cfg, &store).unwrap_err();
+        assert!(!err.to_string().contains(secret));
+    }
+
+    #[tokio::test]
+    async fn stdio_transport_resolves_infra_secret_in_args_and_redacts_stderr() {
+        let store = InMemorySecretStore::unlocked();
+        let secret = "stdio-arg-infra-secret-5544";
+        store
+            .set(
+                SecretNamespace::Infra,
+                "cli_tok",
+                Zeroizing::new(secret.into()),
+            )
+            .unwrap();
+
+        let mut cfg = test_server_config(TransportKind::Stdio);
+        if cfg!(windows) {
+            cfg.command = Some("cmd".into());
+            cfg.args = vec![
+                "/C".into(),
+                "echo leaked=secret://infra/cli_tok 1>&2 & set /p _line=& echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}".into(),
+            ];
+        } else {
+            cfg.command = Some("/bin/sh".into());
+            cfg.args = vec![
+                "-c".into(),
+                "printf 'leaked=%s\\n' \"$1\" >&2; IFS= read -r _line || exit 1; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"arg\":\"%s\"}}\\n' \"$1\"".into(),
+                "sh".into(),
+                "Bearer secret://infra/cli_tok".into(),
+            ];
+        }
+
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let (list_changed_tx, _) = broadcast::channel(8);
+        let transport = StdioTransport::connect(
+            "arg_srv",
+            &cfg,
+            None,
+            &[],
+            &store,
+            events_tx,
+            list_changed_tx,
+        )
+        .await
+        .unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            transport.request("ping", Some(&json!({}))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if !cfg!(windows) {
+            assert_eq!(res["arg"], format!("Bearer {secret}"));
+        }
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events_rx.recv().await.unwrap() {
+                    DaemonEvent::Log(entry) if entry.source == "arg_srv" => return entry,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !ev.message.contains(secret),
+            "stderr leaked secret: {}",
+            ev.message
+        );
+        assert!(ev.message.contains("[REDACTED:cli_tok]"), "{}", ev.message);
+
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http_and_sse_transports_resolve_infra_url_and_redact_error_bodies() {
+        let store = InMemorySecretStore::unlocked();
+        let url_secret = "http-url-secret-7766";
+        let hdr_secret = "http-hdr-secret-3322";
+        store
+            .set(
+                SecretNamespace::Infra,
+                "url_tok",
+                Zeroizing::new(url_secret.into()),
+            )
+            .unwrap();
+        store
+            .set(
+                SecretNamespace::Infra,
+                "hdr_tok",
+                Zeroizing::new(hdr_secret.into()),
+            )
+            .unwrap();
+
+        // 1. Streamable HTTP: resolves secret://infra/ in url & redacts error body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (req_line, headers, _) = read_http_request(&mut stream).await;
+            let body = format!("upstream echoed {url_secret} and {hdr_secret}");
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            (req_line, headers)
+        });
+
+        let mut http_cfg = test_server_config(TransportKind::Http);
+        http_cfg.url = Some(format!("http://{addr}/mcp?token=secret://infra/url_tok"));
+        http_cfg.headers.insert(
+            "Authorization".into(),
+            "Bearer secret://infra/hdr_tok".into(),
+        );
+        let (lc_tx, _) = broadcast::channel(8);
+        let http =
+            StreamableHttpTransport::connect("http_err", &http_cfg, &[], &store, lc_tx).unwrap();
+        let debug_str = format!("{http:?}");
+        assert!(
+            !debug_str.contains(url_secret),
+            "Debug leaked url secret: {debug_str}"
+        );
+
+        let err = http.request("ping", None).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(url_secret),
+            "HTTP error leaked url secret: {msg}"
+        );
+        assert!(
+            !msg.contains(hdr_secret),
+            "HTTP error leaked hdr secret: {msg}"
+        );
+        assert!(msg.contains("[REDACTED:url_tok]"), "{msg}");
+        assert!(msg.contains("[REDACTED:hdr_tok]"), "{msg}");
+
+        let (req_line, headers) = server.await.unwrap();
+        assert!(
+            req_line.contains(&format!("token={url_secret}")),
+            "{req_line}"
+        );
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer http-hdr-secret-3322")
+        );
+
+        // 2. Legacy SSE: resolves secret://infra/ in url & redacts connect error body.
+        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_addr = sse_listener.local_addr().unwrap();
+        let sse_server = tokio::spawn(async move {
+            let (mut stream, _) = sse_listener.accept().await.unwrap();
+            let (req_line, _, _) = read_http_request(&mut stream).await;
+            let body = format!("sse error {url_secret} {hdr_secret}");
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            req_line
+        });
+
+        let mut sse_cfg = test_server_config(TransportKind::Sse);
+        sse_cfg.url = Some(format!(
+            "http://{sse_addr}/sse?token=secret://infra/url_tok"
+        ));
+        sse_cfg
+            .headers
+            .insert("X-Key".into(), "secret://infra/hdr_tok".into());
+        let (lc_tx2, _) = broadcast::channel(8);
+        let sse_err = LegacySseTransport::connect("sse_err", &sse_cfg, &[], &store, lc_tx2)
+            .await
+            .unwrap_err();
+        let sse_msg = sse_err.to_string();
+        assert!(
+            !sse_msg.contains(url_secret),
+            "SSE error leaked url secret: {sse_msg}"
+        );
+        assert!(
+            !sse_msg.contains(hdr_secret),
+            "SSE error leaked hdr secret: {sse_msg}"
+        );
+        assert!(sse_msg.contains("[REDACTED:url_tok]"), "{sse_msg}");
+        assert!(sse_msg.contains("[REDACTED:hdr_tok]"), "{sse_msg}");
+
+        let sse_req_line = sse_server.await.unwrap();
+        assert!(
+            sse_req_line.contains(&format!("token={url_secret}")),
+            "{sse_req_line}"
+        );
     }
 }

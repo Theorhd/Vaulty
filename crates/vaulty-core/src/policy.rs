@@ -64,6 +64,16 @@ pub fn is_valid_canonical_rule(rule: &str) -> bool {
     }
 }
 
+/// Validates a secret key name (non-empty; forbids `{`, `}`, `:`, and whitespace).
+#[must_use]
+pub fn is_valid_secret_key(key: &str) -> bool {
+    !key.trim().is_empty()
+        && !key.contains('{')
+        && !key.contains('}')
+        && !key.contains(':')
+        && !key.chars().any(char::is_whitespace)
+}
+
 /// Evaluates canonical `<server>:<tool>` rules against `(server_id, upstream_tool)`.
 /// Strictly deny-by-default: an empty rule list always returns `false`.
 #[must_use]
@@ -139,5 +149,16 @@ mod tests {
         assert!(!is_valid_canonical_rule(":fill"));
         assert!(!is_valid_canonical_rule("playwright:"));
         assert!(!is_valid_canonical_rule("a:b:c"));
+    }
+
+    #[test]
+    fn secret_key_validation_rejects_empty_delimiters_and_whitespace() {
+        assert!(is_valid_secret_key("API_TOKEN"));
+        assert!(is_valid_secret_key("github-token.prod"));
+        assert!(!is_valid_secret_key(""));
+        assert!(!is_valid_secret_key("   "));
+        assert!(!is_valid_secret_key("bad key"));
+        assert!(!is_valid_secret_key("bad:key"));
+        assert!(!is_valid_secret_key("{bad}"));
     }
 }
