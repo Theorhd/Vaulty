@@ -2237,8 +2237,9 @@ mod tests {
         if cfg!(target_os = "windows") {
             cfg.command = Some("cmd".into());
             cfg.args = vec![
+                "/V:ON".into(),
                 "/C".into(),
-                "set /p init_req= & echo {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"} & set /p r1= & echo {\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"} & set /p r2= & echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":%r1%,\"unknown_reply\":%r2%}}".into(),
+                "set /p init_req= & echo {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"} & set /p r1= & echo {\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"} & set /p r2= & echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots_reply\":!r1!,\"unknown_reply\":!r2!}}".into(),
             ];
         } else {
             cfg.command = Some("/bin/sh".into());

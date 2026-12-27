@@ -308,7 +308,12 @@ mod tests {
         let paths = VaultyPaths::resolve_with(Platform::MacOs, env).unwrap();
         assert_eq!(paths.config_dir, PathBuf::from("/tmp/custom-vaulty/config"));
         assert_eq!(paths.state_dir, PathBuf::from("/tmp/custom-vaulty/state"));
-        assert_eq!(paths.ipc_endpoint(), "/tmp/custom-vaulty/state/vaulty.sock");
+        assert_eq!(
+            PathBuf::from(paths.ipc_endpoint()),
+            PathBuf::from("/tmp/custom-vaulty")
+                .join("state")
+                .join("vaulty.sock")
+        );
     }
 
     #[test]
