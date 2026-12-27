@@ -40,7 +40,7 @@ pub trait TunnelDriver: Send + Sync + fmt::Debug {
 
 enum TunnelShutdown {
     Child {
-        child: Child,
+        child: Box<Child>,
         drain_task: Option<JoinHandle<()>>,
     },
     Tailscale {
@@ -641,7 +641,7 @@ impl TunnelDriver for CloudflaredDriver {
                 driver: self.name(),
                 public_url,
                 shutdown: Some(TunnelShutdown::Child {
-                    child,
+                    child: Box::new(child),
                     drain_task: Some(drain_task),
                 }),
             });
@@ -702,7 +702,7 @@ impl TunnelDriver for CloudflaredDriver {
             driver: self.name(),
             public_url,
             shutdown: Some(TunnelShutdown::Child {
-                child,
+                child: Box::new(child),
                 drain_task: Some(drain_task),
             }),
         })
@@ -1364,7 +1364,7 @@ exit 0
             driver: "cloudflared_quick",
             public_url: "https://crash-test.trycloudflare.com".into(),
             shutdown: Some(TunnelShutdown::Child {
-                child,
+                child: Box::new(child),
                 drain_task: None,
             }),
         };
