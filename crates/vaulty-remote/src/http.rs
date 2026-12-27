@@ -88,6 +88,7 @@ const PROXY_HEADERS: &[&str] = &[
 #[derive(Debug, Clone)]
 struct HttpSessionEntry {
     subject_id: String,
+    local_token_hash: Option<String>,
     oauth_token_epoch: Option<u64>,
     view: ExposureView,
     client_name: String,
@@ -196,6 +197,7 @@ impl HttpSessionRegistry {
             session_id.clone(),
             HttpSessionEntry {
                 subject_id: auth.subject_id.clone(),
+                local_token_hash: auth.local_token_hash.clone(),
                 oauth_token_epoch: auth.oauth_token_epoch,
                 view,
                 client_name: auth.client_name.clone(),
@@ -275,6 +277,32 @@ impl HttpSessionRegistry {
         let ids: Vec<String> = map
             .iter()
             .filter(|(_, entry)| entry.subject_id == subject_id)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for sid in ids {
+            if let Some(entry) = map.remove(&sid) {
+                removed.push((sid, entry.cancel));
+            }
+        }
+        removed
+    }
+
+    fn remove_by_subject_and_token_hash(
+        &self,
+        subject_id: &str,
+        token_hash: &str,
+    ) -> Vec<CancelledSession> {
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, entry)| {
+                entry.subject_id == subject_id
+                    && entry
+                        .local_token_hash
+                        .as_deref()
+                        .is_some_and(|h| constant_time_eq_hex(h, token_hash))
+            })
             .map(|(sid, _)| sid.clone())
             .collect();
         let mut removed = Vec::with_capacity(ids.len());
@@ -367,6 +395,26 @@ impl RemoteHttpState {
     #[must_use]
     pub fn revoke_sessions_for_subject(&self, subject_id: &str) -> Vec<String> {
         let removed = self.sessions.remove_by_subject(subject_id);
+        let mut sids = Vec::with_capacity(removed.len());
+        for (sid, cancel) in removed {
+            cancel.cancel();
+            sids.push(sid);
+        }
+        sids
+    }
+
+    /// Immediately removes and cancels active local HTTP MCP sessions authenticated
+    /// with `token_hash` for `subject_id`. Returns the removed session IDs so callers
+    /// can close them in [`vaulty_mcp::McpHub`].
+    #[must_use]
+    pub fn revoke_sessions_for_local_token_hash(
+        &self,
+        subject_id: &str,
+        token_hash: &str,
+    ) -> Vec<String> {
+        let removed = self
+            .sessions
+            .remove_by_subject_and_token_hash(subject_id, token_hash);
         let mut sids = Vec::with_capacity(removed.len());
         for (sid, cancel) in removed {
             cancel.cancel();
@@ -808,6 +856,7 @@ async fn approve_security_headers(req: Request, next: Next) -> Response {
 
 struct AuthenticatedClient {
     subject_id: String,
+    local_token_hash: Option<String>,
     client_name: String,
     profile: String,
     oauth_client_id: Option<String>,
@@ -911,6 +960,7 @@ async fn authenticate_mcp_request(
 
         return Ok(AuthenticatedClient {
             subject_id: format!("oauth:{}", claims.client_id),
+            local_token_hash: None,
             client_name,
             profile: claims.profile,
             oauth_client_id: Some(claims.client_id),
@@ -932,6 +982,7 @@ async fn authenticate_mcp_request(
 
     Ok(AuthenticatedClient {
         subject_id: format!("local:{}", local_record.client_id),
+        local_token_hash: Some(sha256_hex(token.as_str())),
         client_name: local_record.client_id,
         profile: local_record.profile,
         oauth_client_id: None,

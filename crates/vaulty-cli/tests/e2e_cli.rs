@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -26,11 +28,26 @@ const EXPECTED_DOCTOR_CHECKS: [&str; 6] = [
     "Remote & Tunnel",
 ];
 
+fn test_user_for(vaulty_home: &Path) -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(vaulty_home.to_path_buf())
+        .or_insert_with(|| {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            format!("e2e-{}-{id}", std::process::id())
+        })
+        .clone()
+}
+
 fn isolated_paths(dir: &tempfile::TempDir) -> VaultyPaths {
     let home = dir.path().to_string_lossy().to_string();
+    let user = test_user_for(dir.path());
     VaultyPaths::resolve_with(Platform::current(), |k| match k {
         "VAULTY_HOME" => Some(home.clone()),
-        "USER" => Some("e2e-cli-tester".to_string()),
+        "USER" => Some(user.clone()),
         _ => None,
     })
     .unwrap()
@@ -61,9 +78,9 @@ fn seed_isolated_config_and_passphrase_vault(paths: &VaultyPaths) -> u16 {
 }
 
 fn vaulty_cmd(vaulty_home: &Path) -> Command {
+    let user = test_user_for(vaulty_home);
     let mut cmd = Command::new(BIN_PATH);
-    cmd.env("VAULTY_HOME", vaulty_home)
-        .env("USER", "e2e-cli-tester");
+    cmd.env("VAULTY_HOME", vaulty_home).env("USER", user);
     cmd
 }
 

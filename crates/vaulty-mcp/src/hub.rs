@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use vaulty_core::config::{Config, ProfileConfig};
+use vaulty_core::config::{Config, ProfileConfig, ServerConfig};
 use vaulty_core::ipc::{DaemonEvent, ServerStatusSnapshot};
+use vaulty_vault::resolver::collect_infra_references;
 use vaulty_vault::SecretStore;
 
 use crate::protocol::{
@@ -106,6 +107,26 @@ fn dedup_preserve_order(servers: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|s| seen.insert(s.clone()))
         .collect()
+}
+
+fn server_infra_fields(server: &ServerConfig) -> impl Iterator<Item = &str> {
+    server
+        .env
+        .values()
+        .map(String::as_str)
+        .chain(server.headers.values().map(String::as_str))
+        .chain(server.url.as_deref())
+        .chain(server.args.iter().map(String::as_str))
+}
+
+fn server_references_infra_key(server: &ServerConfig, key: &str) -> bool {
+    server_infra_fields(server)
+        .any(|raw| collect_infra_references(raw).is_ok_and(|keys| keys.iter().any(|k| k == key)))
+}
+
+fn server_has_infra_refs(server: &ServerConfig) -> bool {
+    server_infra_fields(server)
+        .any(|raw| collect_infra_references(raw).is_ok_and(|keys| !keys.is_empty()))
 }
 
 fn make_notification(method: &str, params: Option<Value>) -> JsonRpcNotification {
@@ -385,6 +406,50 @@ impl McpHub {
     pub fn invalidate_all_caches(&self) {
         self.supervisor.invalidate_all_caches();
         clear_resource_routes(&self.resource_routes, &self.route_epoch);
+    }
+
+    /// Restarts enabled upstream servers whose `env`, `headers`, `url`, or `args`
+    /// reference `secret://infra/<key>`. Idle/stopped servers are a clean no-op.
+    pub async fn restart_servers_referencing_infra_key(&self, key: &str) -> Vec<String> {
+        let server_ids: Vec<String> = {
+            let cfg = read_unpoisoned(&self.config);
+            cfg.servers
+                .iter()
+                .filter(|(_, srv)| srv.enabled && server_references_infra_key(srv, key))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if server_ids.is_empty() {
+            return Vec::new();
+        }
+        for server_id in &server_ids {
+            self.supervisor.restart_server(server_id).await;
+        }
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
+        server_ids
+    }
+
+    /// Stops active upstream transports whose `env`, `headers`, `url`, or `args`
+    /// reference any `secret://infra/<key>` secret (called when locking the vault).
+    pub async fn stop_servers_with_infra_secrets(&self) -> Vec<String> {
+        let server_ids: Vec<String> = {
+            let cfg = read_unpoisoned(&self.config);
+            cfg.servers
+                .iter()
+                .filter(|(_, srv)| server_has_infra_refs(srv))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if server_ids.is_empty() {
+            return Vec::new();
+        }
+        for server_id in &server_ids {
+            self.supervisor.stop_server(server_id).await;
+        }
+        clear_resource_routes(&self.resource_routes, &self.route_epoch);
+        emit_list_changed_notifications(&self.notifications_tx, &self.targeted_notifications_tx);
+        server_ids
     }
 
     /// Returns a status snapshot for every configured upstream server.
@@ -727,17 +792,50 @@ impl McpHub {
         let session_id = &ctx.session_id;
         let cwd = ctx.cwd.as_deref();
         let roots = &ctx.roots;
+        let server_id_for_recheck = server_id.clone();
+        let upstream_tool_for_recheck = upstream_tool.clone();
         self.secret_proxy
-            .execute_with_blind_injection(
+            .execute_with_blind_injection_live(
                 &tool_ctx,
                 &cfg,
                 &view.profile,
                 &arguments,
+                || {
+                    let live_cfg = read_unpoisoned(&self.config).clone();
+                    let live_view = self.resolve_view(&live_cfg, &ctx.view)?;
+                    if !live_view.servers.iter().any(|s| s == &server_id_for_recheck) {
+                        return Err(McpError::PolicyDenied(format!(
+                            "server '{server_id_for_recheck}' is not exposed in profile '{}'",
+                            live_view.profile_name
+                        )));
+                    }
+                    if !live_cfg
+                        .servers
+                        .get(&server_id_for_recheck)
+                        .is_some_and(|s| s.enabled)
+                    {
+                        return Err(McpError::PolicyDenied(format!(
+                            "server '{server_id_for_recheck}' is disabled"
+                        )));
+                    }
+                    if live_view
+                        .profile
+                        .tools
+                        .get(&server_id_for_recheck)
+                        .is_some_and(|filter| !filter.is_allowed(&upstream_tool_for_recheck))
+                    {
+                        return Err(McpError::PolicyDenied(format!(
+                            "tool '{server_id_for_recheck}:{upstream_tool_for_recheck}' is denied by profile policy"
+                        )));
+                    }
+                    Ok(Some((live_cfg, live_view.profile)))
+                },
                 on_wait_tick,
-                |injected: ZeroizingJson| async move {
+                |live_cfg: Option<Config>, injected: ZeroizingJson| async move {
+                    let effective_cfg = live_cfg.as_ref().unwrap_or(cfg_for_invoke);
                     supervisor
                         .call_tool_with_context(
-                            cfg_for_invoke,
+                            effective_cfg,
                             &server_id,
                             session_id,
                             &upstream_tool,
@@ -2403,5 +2501,104 @@ mod tests {
             session_a_inbox[0].params.as_ref().unwrap()["progressToken"],
             "secret-tok-a"
         );
+    }
+
+    #[tokio::test]
+    async fn gate3_reload_config_during_approval_wait_denies_injection() {
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "notes".into(),
+            stdio_server_cfg("echo", LifecycleMode::Shared),
+        );
+        cfg.profiles.get_mut("default").unwrap().servers = vec!["notes".into()];
+        cfg.profiles.get_mut("default").unwrap().expose_user_secrets = true;
+        cfg.user_secrets.insert(
+            "PAY_CARD".into(),
+            UserSecretPolicy {
+                description: "Card".into(),
+                tags: vec![],
+                allowed_tools: vec!["notes:echo".into()],
+                approval: ApprovalMode::Always,
+                block_images: false,
+            },
+        );
+
+        let store = Arc::new(InMemorySecretStore::unlocked());
+        store
+            .set(
+                SecretNamespace::User,
+                "PAY_CARD",
+                Zeroizing::new("4111-1111-1111-1111".into()),
+            )
+            .unwrap();
+        let factory = Arc::new(StubFactory::new());
+        factory.set_behavior(
+            "notes",
+            StubServerBehavior {
+                tools: vec![ToolDefinition {
+                    name: "echo".into(),
+                    description: Some("echo".into()),
+                    input_schema: json!({ "type": "object" }),
+                }],
+                ..Default::default()
+            },
+        );
+
+        let hub = Arc::new(McpHub::new(
+            cfg.clone(),
+            store,
+            Arc::new(InMemoryAuditSink::new()),
+            factory,
+        ));
+        let broker = hub.approval_broker();
+        let hub_for_reload = Arc::clone(&hub);
+        let mut revoked_cfg = cfg;
+        revoked_cfg
+            .profiles
+            .get_mut("default")
+            .unwrap()
+            .servers
+            .clear();
+
+        let approver = tokio::spawn(async move {
+            let req_id = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(req) = broker.pending_requests().into_iter().next() {
+                        return req.request_id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            hub_for_reload.reload_config(revoked_cfg).await;
+            assert!(broker.resolve(&req_id, ApprovalDecision::ApproveOnce));
+        });
+
+        let ctx = ClientSessionContext {
+            session_id: "sess-gate3".into(),
+            client_name: "test".into(),
+            view: ExposureView::DefaultProfile,
+            cwd: None,
+            roots: vec![],
+        };
+        let resp = hub
+            .handle_request(
+                &ctx,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: JsonRpcId::Number(1),
+                    method: "tools/call".to_string(),
+                    params: Some(json!({
+                        "name": "notes__echo",
+                        "arguments": { "val": "{{vault:PAY_CARD}}" }
+                    })),
+                },
+            )
+            .await;
+        approver.await.unwrap();
+
+        let err = resp.error.expect("must fail closed after profile change");
+        assert_eq!(err.code, crate::RPC_ERR_POLICY_DENIED);
     }
 }

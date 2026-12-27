@@ -1599,6 +1599,45 @@ pub async fn handle_connect(paths: &VaultyPaths, args: ConnectArgs) -> anyhow::R
                 }
                 TokenRegistration::None => {}
             }
+        } else {
+            // Reconnecting from HTTP to bridge: revoke all prior local tokens for this client.
+            match try_send_ipc(
+                paths,
+                &IpcRequest::RevokeLocalTokens {
+                    client_id: args.client.clone(),
+                },
+            )
+            .await
+            {
+                Ok(Some(IpcResponse::Ok { .. })) => {}
+                Ok(Some(IpcResponse::Error { code, message })) => {
+                    eprintln!(
+                        "Warning: failed to revoke previous loopback token(s) ({code}: {message})."
+                    );
+                }
+                Ok(None) => {
+                    if paths.state_file().exists() {
+                        match StateStore::new(paths.state_file()) {
+                            Ok(store) => {
+                                if let Err(err) = store.revoke_local_tokens_for_client(&args.client)
+                                {
+                                    eprintln!(
+                                        "Warning: failed to revoke previous loopback token(s): {err}."
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Warning: failed to open state.json to revoke previous loopback token(s): {err}."
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Warning: failed to revoke previous loopback token(s): {err}.");
+                }
+            }
         }
     }
 
@@ -2539,6 +2578,74 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(http_mcp_init_status(port, &tok2).await, 401);
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_connect_http_to_bridge_revokes_previous_local_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+        let client_cfg_path = dir.path().join("cursor-mcp.json");
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut cfg = Config::default();
+        cfg.daemon.port = port;
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let handle = crate::daemon::start_daemon_with_remote(
+            paths.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        handle_connect(
+            &paths,
+            ConnectArgs {
+                client: "cursor".into(),
+                profile: None,
+                server: None,
+                exposure: crate::cli::ExposureArg::Hub,
+                mode: Some(ConnectMode::Http),
+                config_path: Some(client_cfg_path.clone()),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&client_cfg_path).unwrap()).unwrap();
+        let tok_http = v["mcpServers"]["vaulty"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_string();
+        assert_eq!(http_mcp_init_status(port, &tok_http).await, 200);
+
+        // Reconnecting via bridge revokes the previous HTTP bearer token live.
+        handle_connect(
+            &paths,
+            ConnectArgs {
+                client: "cursor".into(),
+                profile: None,
+                server: None,
+                exposure: crate::cli::ExposureArg::Hub,
+                mode: Some(ConnectMode::Bridge),
+                config_path: Some(client_cfg_path),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(http_mcp_init_status(port, &tok_http).await, 401);
 
         handle.shutdown_and_wait().await.unwrap();
     }

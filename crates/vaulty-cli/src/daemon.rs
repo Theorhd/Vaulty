@@ -54,6 +54,9 @@ pub trait RemoteController: Send + Sync + fmt::Debug {
     fn start_pairing(&self, profile: &str, ttl_secs: u64) -> Result<PairingSessionDto, String>;
     fn list_cloud_clients(&self) -> Vec<CloudClientSummary>;
     fn revoke_cloud_client(&self, client_id: &str) -> Result<bool, String>;
+    fn revoke_cloud_http_sessions(&self, _client_id: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn register_local_token_hash(
         &self,
         _client_id: &str,
@@ -76,6 +79,13 @@ pub trait RemoteController: Send + Sync + fmt::Debug {
         Err("remote HTTP server is unavailable".to_string())
     }
     fn revoke_local_http_sessions(&self, _client_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn revoke_local_http_sessions_for_token(
+        &self,
+        _client_id: &str,
+        _token_hash: &str,
+    ) -> Vec<String> {
         Vec::new()
     }
     fn issue_approval_url(&self, _request_id: &str, _ttl_secs: u64) -> Option<String> {
@@ -198,25 +208,14 @@ impl RemoteController for DaemonRemoteController {
     }
 
     fn revoke_cloud_client(&self, client_id: &str) -> Result<bool, String> {
-        let res = self
-            .state_store
+        self.state_store
             .revoke_client(client_id)
-            .map_err(|err| err.to_string());
-        // Always cancel active HTTP/SSE sessions in memory (matches StateStore fail-closed revoke).
-        let removed_sids = self
-            .http_state
-            .revoke_sessions_for_subject(&format!("oauth:{client_id}"));
-        if !removed_sids.is_empty() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let hub = Arc::clone(&self.hub);
-                handle.spawn(async move {
-                    for sid in removed_sids {
-                        hub.close_session(&sid).await;
-                    }
-                });
-            }
-        }
-        res
+            .map_err(|err| err.to_string())
+    }
+
+    fn revoke_cloud_http_sessions(&self, client_id: &str) -> Vec<String> {
+        self.http_state
+            .revoke_sessions_for_subject(&format!("oauth:{client_id}"))
     }
 
     fn register_local_token_hash(
@@ -254,6 +253,15 @@ impl RemoteController for DaemonRemoteController {
     fn revoke_local_http_sessions(&self, client_id: &str) -> Vec<String> {
         self.http_state
             .revoke_sessions_for_subject(&format!("local:{client_id}"))
+    }
+
+    fn revoke_local_http_sessions_for_token(
+        &self,
+        client_id: &str,
+        token_hash: &str,
+    ) -> Vec<String> {
+        self.http_state
+            .revoke_sessions_for_local_token_hash(&format!("local:{client_id}"), token_hash)
     }
 
     fn issue_approval_url(&self, request_id: &str, ttl_secs: u64) -> Option<String> {
@@ -1240,6 +1248,9 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
                     } else {
                         state.clear_log_redactor();
                     }
+                    if ns == SecretNamespace::Infra {
+                        state.hub.restart_servers_referencing_infra_key(&key).await;
+                    }
                     state.hub.invalidate_all_caches();
                     ok_json(&serde_json::json!({
                         "stored": true,
@@ -1278,6 +1289,9 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
                         state.clear_log_redactor();
                     }
                     if deleted {
+                        if ns == SecretNamespace::Infra {
+                            state.hub.restart_servers_referencing_infra_key(&key).await;
+                        }
                         state.hub.invalidate_all_caches();
                     }
                     ok_json(&serde_json::json!({
@@ -1319,6 +1333,7 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
         IpcRequest::LockVault => {
             state.store.lock();
             state.clear_log_redactor();
+            state.hub.stop_servers_with_infra_secrets().await;
             ok_json(&serde_json::json!({ "vault_unlocked": false }))
         }
         IpcRequest::UnlockVault { passphrase } => {
@@ -1354,11 +1369,25 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
         IpcRequest::RevokeCloudClient { client_id } => match state.current_remote() {
             Some(remote) => {
                 let cid = client_id.clone();
-                match tokio::task::spawn_blocking(move || remote.revoke_cloud_client(&cid)).await {
-                    Ok(Ok(revoked)) => {
-                        ok_json(&serde_json::json!({ "revoked": revoked, "client_id": client_id }))
+                match tokio::task::spawn_blocking(move || {
+                    let res = remote.revoke_cloud_client(&cid);
+                    // Always cancel active HTTP/SSE sessions in memory (matches StateStore fail-closed revoke).
+                    let removed_sids = remote.revoke_cloud_http_sessions(&cid);
+                    (res, removed_sids)
+                })
+                .await
+                {
+                    Ok((res, removed_sids)) => {
+                        for sid in removed_sids {
+                            state.hub.close_session(&sid).await;
+                        }
+                        match res {
+                            Ok(revoked) => ok_json(
+                                &serde_json::json!({ "revoked": revoked, "client_id": client_id }),
+                            ),
+                            Err(msg) => IpcResponse::error("revoke_failed", msg),
+                        }
                     }
-                    Ok(Err(msg)) => IpcResponse::error("revoke_failed", msg),
                     Err(err) => IpcResponse::error("internal_error", err.to_string()),
                 }
             }
@@ -1448,16 +1477,30 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
             match state.current_remote() {
                 Some(remote) => {
                     let cid = client_id.clone();
+                    let hash = token_hash.clone();
                     match tokio::task::spawn_blocking(move || {
-                        remote.revoke_local_token_hash(&cid, &token_hash)
+                        let res = remote.revoke_local_token_hash(&cid, &hash);
+                        let removed_sids = if matches!(res, Ok(true)) {
+                            remote.revoke_local_http_sessions_for_token(&cid, &hash)
+                        } else {
+                            Vec::new()
+                        };
+                        (res, removed_sids)
                     })
                     .await
                     {
-                        Ok(Ok(revoked)) => ok_json(&serde_json::json!({
-                            "revoked": revoked,
-                            "client_id": client_id,
-                        })),
-                        Ok(Err(msg)) => IpcResponse::error("revoke_failed", msg),
+                        Ok((res, removed_sids)) => {
+                            for sid in removed_sids {
+                                state.hub.close_session(&sid).await;
+                            }
+                            match res {
+                                Ok(revoked) => ok_json(&serde_json::json!({
+                                    "revoked": revoked,
+                                    "client_id": client_id,
+                                })),
+                                Err(msg) => IpcResponse::error("revoke_failed", msg),
+                            }
+                        }
                         Err(err) => IpcResponse::error("internal_error", err.to_string()),
                     }
                 }
@@ -3327,6 +3370,334 @@ mod tests {
         assert!(
             post_revoke_text.starts_with("HTTP/1.1 401"),
             "{post_revoke_text}"
+        );
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn infra_secret_mutations_restart_and_lock_stops_infra_transports() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vaulty_core::config::{LifecycleMode, ServerConfig, TransportKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        // Mock Streamable HTTP MCP server that counts initialize requests.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let init_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let init_hits_srv = Arc::clone(&init_hits);
+        let mock_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let init_hits_srv = Arc::clone(&init_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("\"method\":\"initialize\"") {
+                        init_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}"#
+                    } else if req.contains("\"method\":\"tools/list\"") {
+                        r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}"#
+                    } else if req.contains("\"method\":\"resources/list\"") {
+                        r#"{"jsonrpc":"2.0","id":3,"result":{"resources":[]}}"#
+                    } else if req.contains("\"method\":\"prompts/list\"") {
+                        r#"{"jsonrpc":"2.0","id":3,"result":{"prompts":[]}}"#
+                    } else if req.contains("\"method\":\"notifications/initialized\"") {
+                        let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":4,"result":{}}"#
+                    };
+                    // Echo the actual request id from JSON body if present.
+                    let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let body_owned =
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(req_body) {
+                            let mut reply: serde_json::Value = serde_json::from_str(body).unwrap();
+                            if let Some(id) = v.get("id") {
+                                reply["id"] = id.clone();
+                            }
+                            reply.to_string()
+                        } else {
+                            body.to_string()
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_owned}",
+                        body_owned.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let vault_pass = "infra-lifecycle-pass";
+        {
+            let store =
+                FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+            store.init_passphrase(vault_pass).unwrap();
+            store
+                .set(
+                    SecretNamespace::Infra,
+                    "upstream_tok",
+                    Zeroizing::new("tok-v1".into()),
+                )
+                .unwrap();
+            store.lock();
+        }
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            "Authorization".into(),
+            "Bearer secret://infra/upstream_tok".into(),
+        );
+        cfg.servers.insert(
+            "infra_srv".into(),
+            ServerConfig {
+                enabled: true,
+                transport: TransportKind::Http,
+                command: None,
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: Some(format!("http://{upstream_addr}/mcp")),
+                headers,
+                lifecycle: LifecycleMode::Shared,
+                idle_timeout_secs: 300,
+            },
+        );
+        cfg.profiles.get_mut("default").unwrap().servers = vec!["infra_srv".into()];
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let handle = start_daemon(paths.clone(), None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        let state = handle.state();
+
+        let unlock = handle_control_request(
+            state,
+            IpcRequest::UnlockVault {
+                passphrase: Some(RedactedString::new(vault_pass)),
+            },
+        )
+        .await;
+        assert!(matches!(unlock, IpcResponse::Ok { .. }));
+
+        // Trigger upstream connection via tools/list.
+        let ctx = vaulty_mcp::ClientSessionContext {
+            session_id: "sess-infra".into(),
+            client_name: "test".into(),
+            view: vaulty_mcp::ExposureView::DefaultProfile,
+            cwd: None,
+            roots: vec![],
+        };
+        let _ = state
+            .hub
+            .handle_request(
+                &ctx,
+                vaulty_mcp::protocol::JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: vaulty_mcp::protocol::JsonRpcId::Number(1),
+                    method: "tools/list".into(),
+                    params: None,
+                },
+            )
+            .await;
+        assert_eq!(init_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            state.hub.server_statuses()[0].state,
+            vaulty_core::ipc::ServerRuntimeState::Ready
+        );
+
+        // Updating infra secret restarts/evicts infra_srv.
+        let set_resp = handle_control_request(
+            state,
+            IpcRequest::SetSecret {
+                namespace: "infra".into(),
+                key: "upstream_tok".into(),
+                value: RedactedString::new("tok-v2"),
+            },
+        )
+        .await;
+        assert!(matches!(set_resp, IpcResponse::Ok { .. }));
+        assert_eq!(
+            state.hub.server_statuses()[0].state,
+            vaulty_core::ipc::ServerRuntimeState::Stopped
+        );
+
+        // Reconnect, then LockVault must stop the active infra transport.
+        let _ = state
+            .hub
+            .handle_request(
+                &ctx,
+                vaulty_mcp::protocol::JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: vaulty_mcp::protocol::JsonRpcId::Number(2),
+                    method: "tools/list".into(),
+                    params: None,
+                },
+            )
+            .await;
+        assert_eq!(init_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            state.hub.server_statuses()[0].state,
+            vaulty_core::ipc::ServerRuntimeState::Ready
+        );
+
+        let lock = handle_control_request(state, IpcRequest::LockVault).await;
+        assert!(matches!(lock, IpcResponse::Ok { .. }));
+        assert_eq!(
+            state.hub.server_statuses()[0].state,
+            vaulty_core::ipc::ServerRuntimeState::Stopped
+        );
+
+        mock_srv.abort();
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_local_token_hash_closes_matching_sse_and_preserves_other_token_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vaulty_remote::sha256_hex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut cfg = Config {
+            version: CURRENT_CONFIG_VERSION,
+            ..Config::default()
+        };
+        cfg.daemon.port = port;
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let handle = start_daemon_with_remote(paths.clone(), None, CancellationToken::new())
+            .await
+            .unwrap();
+        let endpoint = paths.ipc_endpoint();
+
+        let raw1 = "local-token-one-alpha";
+        let hash1 = sha256_hex(raw1);
+        let raw2 = "local-token-two-beta";
+        let hash2 = sha256_hex(raw2);
+
+        for h in [&hash1, &hash2] {
+            let reg = crate::ipc_transport::IpcClient::request(
+                &endpoint,
+                &IpcRequest::RegisterLocalToken {
+                    client_id: "cursor".into(),
+                    profile: "default".into(),
+                    token_hash: h.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(reg, IpcResponse::Ok { .. }));
+        }
+
+        async fn open_sse(port: u16, raw_token: &str) -> (String, tokio::net::TcpStream) {
+            let mut init_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" }
+                }
+            })
+            .to_string();
+            let init_req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {raw_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            init_stream.write_all(init_req.as_bytes()).await.unwrap();
+            let mut init_resp = Vec::new();
+            init_stream.read_to_end(&mut init_resp).await.unwrap();
+            let init_text = String::from_utf8_lossy(&init_resp);
+            assert!(init_text.starts_with("HTTP/1.1 200 OK"), "{init_text}");
+            let sid = init_text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("mcp-session-id")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+
+            let mut sse = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let sse_req = format!(
+                "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {raw_token}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n"
+            );
+            sse.write_all(sse_req.as_bytes()).await.unwrap();
+            let mut head = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut head))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200 OK"));
+            (sid, sse)
+        }
+
+        let (_sid1, mut sse1) = open_sse(port, raw1).await;
+        let (_sid2, mut sse2) = open_sse(port, raw2).await;
+
+        let revoked = crate::ipc_transport::IpcClient::request(
+            &endpoint,
+            &IpcRequest::RevokeLocalTokenHash {
+                client_id: "cursor".into(),
+                token_hash: hash1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            revoked,
+            IpcResponse::Ok {
+                data: serde_json::json!({ "revoked": true, "client_id": "cursor" })
+            }
+        );
+
+        // SSE stream for token1 ends immediately.
+        let mut buf = [0u8; 64];
+        let sse1_closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sse1.read(&mut buf).await.unwrap() == 0 {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(sse1_closed);
+
+        // SSE stream for token2 stays open.
+        let sse2_poll = tokio::time::timeout(Duration::from_millis(120), sse2.read(&mut buf)).await;
+        assert!(
+            sse2_poll.is_err(),
+            "token2 SSE stream must remain open when only token1 hash is revoked"
         );
 
         handle.shutdown_and_wait().await.unwrap();

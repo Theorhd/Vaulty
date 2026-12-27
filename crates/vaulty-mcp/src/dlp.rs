@@ -232,6 +232,18 @@ impl DlpRedactor {
     }
 }
 
+fn is_image_block(block: &Value) -> bool {
+    match block.get("type").and_then(Value::as_str) {
+        Some("image") => true,
+        Some("resource") => block
+            .get("resource")
+            .and_then(|res| res.get("mimeType"))
+            .and_then(Value::as_str)
+            .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/")),
+        _ => false,
+    }
+}
+
 pub fn strip_image_blocks(value: &mut Value) -> usize {
     let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) else {
         return 0;
@@ -239,7 +251,7 @@ pub fn strip_image_blocks(value: &mut Value) -> usize {
 
     let mut stripped = 0;
     for block in content {
-        if block.get("type").and_then(Value::as_str) == Some("image") {
+        if is_image_block(block) {
             *block = json!({
                 "type": "text",
                 "text": IMAGE_BLOCKED_NOTICE,
@@ -507,6 +519,72 @@ mod tests {
         assert_eq!(
             redactor.redact_str("price €- and €"),
             "price [REDACTED:EURO_DASH] and €"
+        );
+    }
+
+    #[test]
+    fn strip_image_blocks_replaces_embedded_image_resources_case_insensitively() {
+        let mut payload = json!({
+            "content": [
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/screenshot.png",
+                        "mimeType": "IMAGE/PNG",
+                        "blob": "aW1hZ2UtZGF0YQ=="
+                    }
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/diagram.svg",
+                        "mimeType": "image/svg+xml",
+                        "text": "<svg></svg>"
+                    }
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/notes.txt",
+                        "mimeType": "text/plain",
+                        "text": "safe text"
+                    }
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/data.json",
+                        "mimeType": "application/json",
+                        "text": "{\"ok\":true}"
+                    }
+                }
+            ]
+        });
+
+        let stripped = strip_image_blocks(&mut payload);
+        assert_eq!(stripped, 2);
+        assert_eq!(
+            payload["content"],
+            json!([
+                { "type": "text", "text": IMAGE_BLOCKED_NOTICE },
+                { "type": "text", "text": IMAGE_BLOCKED_NOTICE },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/notes.txt",
+                        "mimeType": "text/plain",
+                        "text": "safe text"
+                    }
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/data.json",
+                        "mimeType": "application/json",
+                        "text": "{\"ok\":true}"
+                    }
+                }
+            ])
         );
     }
 

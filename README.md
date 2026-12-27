@@ -190,6 +190,7 @@ Any tool call containing `{{vault:KEY}}` passes through a 4-gate proxy:
 - **Trusted upstream recipient:** an upstream MCP server that is explicitly approved in `allowed_tools` necessarily receives the plaintext secret to perform the action and could exfiltrate it out-of-band. Strict allowlists and human approval mitigate prompt-injection risks, not a malicious approved server.
 - **Coarse visual leak protection:** text-based DLP cannot redact pixels in screenshots. Image stripping (`block_images = true`) is coarse (all image blocks in that response are dropped); setting `block_images = false` exposes unmasked fields rendered into screenshots.
 - **Subprocess tree termination:** OS-level `-pgid` `SIGTERM` -> `SIGKILL` escalation and Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) are deferred under the workspace's `unsafe_code = "forbid"` lint. Current child cleanup relies on `tokio::process::Command::kill_on_drop(true)` (plus Unix `process_group(0)` isolation in `vaulty-mcp`).
+- **Windows Named Pipe multi-user isolation:** on Windows, v1 uses `\\.\pipe\vaulty-<sanitized_USER_or_USERNAME>` with `reject_remote_clients(true)` and Tokio's default pipe security descriptor (no raw Win32 per-SID DACL under `unsafe_code = "forbid"`). Single-user hosts are recommended for v1; per-SID DACLs are tracked for post-v1.
 
 ---
 
