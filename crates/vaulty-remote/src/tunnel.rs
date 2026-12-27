@@ -511,7 +511,7 @@ impl CloudflaredDriver {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_early_exit_check(mut self, timeout: Duration) -> Self {
         self.early_exit_check = timeout;
         self

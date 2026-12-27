@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
@@ -175,7 +175,7 @@ impl JsonlAuditSink {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
 
         file.write_all(line.as_bytes())?;
@@ -1381,7 +1381,7 @@ mod tests {
             outcome: AuditOutcome::Approved,
         });
 
-        let content = fs::read_to_string(&audit_path).unwrap();
+        let content = std::fs::read_to_string(&audit_path).unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 1);
         let decoded: AuditRecord = serde_json::from_str(lines[0]).unwrap();
@@ -1391,7 +1391,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
     }

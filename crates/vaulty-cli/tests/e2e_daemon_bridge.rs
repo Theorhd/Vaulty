@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -31,10 +32,13 @@ use vaulty_vault::{FileVaultStore, SecretNamespace, SecretStore};
 use zeroize::Zeroizing;
 
 fn test_paths(dir: &tempfile::TempDir) -> VaultyPaths {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let user = format!("e2e-bridge-{}-{id}", std::process::id());
     let home = dir.path().to_string_lossy().to_string();
     VaultyPaths::resolve_with(Platform::current(), |k| match k {
         "VAULTY_HOME" => Some(home.clone()),
-        "USER" => Some("e2e-tester".to_string()),
+        "USER" => Some(user.clone()),
         _ => None,
     })
     .unwrap()
@@ -646,6 +650,18 @@ async fn daemon_and_bridge_e2e_lifecycle() {
 async fn vaulty_bridge_binary_auto_spawns_daemon_and_relays_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(&dir);
+    paths.ensure_dirs().unwrap();
+    let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut cfg = Config {
+        version: CURRENT_CONFIG_VERSION,
+        ..Config::default()
+    };
+    cfg.daemon.port = free_port;
+    cfg.save_to(&paths.config_file()).unwrap();
     let endpoint = paths.ipc_endpoint();
     let vaulty_home = dir.path().to_string_lossy().to_string();
 
@@ -653,6 +669,7 @@ async fn vaulty_bridge_binary_auto_spawns_daemon_and_relays_stdio() {
     let mut child = Command::new(bin_path)
         .args(["bridge", "--client", "cli-auto-spawn"])
         .env("VAULTY_HOME", &vaulty_home)
+        .env("USER", &paths.user_id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

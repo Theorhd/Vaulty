@@ -1907,10 +1907,13 @@ mod tests {
     use vaulty_mcp::secret_proxy::{AuditOutcome, AuditSink};
 
     fn test_paths(dir: &tempfile::TempDir) -> VaultyPaths {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let user = format!("daemon-test-{}-{id}", std::process::id());
         let home = dir.path().to_string_lossy().to_string();
         VaultyPaths::resolve_with(Platform::current(), |k| match k {
             "VAULTY_HOME" => Some(home.clone()),
-            "USER" => Some("tester".to_string()),
+            "USER" => Some(user.clone()),
             _ => None,
         })
         .unwrap()

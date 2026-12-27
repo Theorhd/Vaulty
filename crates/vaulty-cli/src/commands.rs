@@ -39,7 +39,17 @@ use crate::daemon::{run_daemon_until_signal, SecretsListResponse, UserSecretMeta
 use crate::doctor::{format_doctor_report, run_doctor, DoctorFailed};
 use crate::ipc_transport::{parse_ndjson_line, read_ndjson_line, IpcClient, IpcError};
 
-const IPC_TIMEOUT: Duration = Duration::from_secs(3);
+const IPC_TIMEOUT: Duration = Duration::from_secs(10);
+const IPC_VAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn ipc_timeout_for(req: &IpcRequest) -> Duration {
+    match req {
+        IpcRequest::UnlockVault { .. }
+        | IpcRequest::SetSecret { .. }
+        | IpcRequest::DeleteSecret { .. } => IPC_VAULT_TIMEOUT,
+        _ => IPC_TIMEOUT,
+    }
+}
 
 /// Dispatches a parsed CLI command against `paths`.
 pub async fn dispatch(
@@ -119,7 +129,7 @@ fn save_config_validated(paths: &VaultyPaths, cfg: &Config) -> anyhow::Result<()
 
 async fn send_ipc(paths: &VaultyPaths, req: &IpcRequest) -> anyhow::Result<IpcResponse> {
     let endpoint = paths.ipc_endpoint();
-    tokio::time::timeout(IPC_TIMEOUT, IpcClient::request(&endpoint, req))
+    tokio::time::timeout(ipc_timeout_for(req), IpcClient::request(&endpoint, req))
         .await
         .with_context(|| format!("timed out waiting for Vaulty daemon at `{endpoint}`"))?
         .with_context(|| format!("failed to reach Vaulty daemon at `{endpoint}`"))
@@ -130,7 +140,7 @@ async fn try_send_ipc(
     req: &IpcRequest,
 ) -> anyhow::Result<Option<IpcResponse>> {
     let endpoint = paths.ipc_endpoint();
-    match tokio::time::timeout(IPC_TIMEOUT, IpcClient::request(&endpoint, req)).await {
+    match tokio::time::timeout(ipc_timeout_for(req), IpcClient::request(&endpoint, req)).await {
         Ok(Ok(resp)) => Ok(Some(resp)),
         Ok(Err(IpcError::Connect(_))) => Ok(None),
         Ok(Err(err)) => Err(err).with_context(|| format!("IPC request to `{endpoint}` failed")),
@@ -2104,10 +2114,13 @@ mod tests {
     use crate::cli::Cli;
 
     fn test_paths(dir: &tempfile::TempDir) -> VaultyPaths {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let user = format!("cli-test-{}-{id}", std::process::id());
         let home = dir.path().to_string_lossy().to_string();
         VaultyPaths::resolve_with(Platform::current(), |k| match k {
             "VAULTY_HOME" => Some(home.clone()),
-            "USER" => Some("cli-tester".to_string()),
+            "USER" => Some(user.clone()),
             _ => None,
         })
         .unwrap()
