@@ -698,6 +698,9 @@ fn write_file_atomic_with_perms(
             .set_permissions(fs::Permissions::from_mode(mode))?;
     }
 
+    #[cfg(not(unix))]
+    let _ = executable;
+
     tmp.persist(path).map_err(|e| AssetError::Io(e.error))?;
     Ok(())
 }
