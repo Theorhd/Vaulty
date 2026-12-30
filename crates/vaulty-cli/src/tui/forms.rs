@@ -112,12 +112,9 @@ impl FormFieldKind {
             Self::Text(s) => FormValue::Text(s.trim().to_string()),
             Self::MaskedText(s) => FormValue::Secret(std::mem::take(s)),
             Self::Toggle(b) => FormValue::Bool(*b),
-            Self::Select { options, index } => FormValue::Selected(
-                options
-                    .get(*index)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+            Self::Select { options, index } => {
+                FormValue::Selected(options.get(*index).cloned().unwrap_or_default())
+            }
             Self::CsvList(s) => FormValue::List(parse_csv_list(s)),
         }
     }
@@ -474,11 +471,7 @@ pub struct ConfirmModal {
 
 impl ConfirmModal {
     #[must_use]
-    pub fn simple(
-        title: impl Into<String>,
-        message: impl Into<String>,
-        kind: ConfirmKind,
-    ) -> Self {
+    pub fn simple(title: impl Into<String>, message: impl Into<String>, kind: ConfirmKind) -> Self {
         Self {
             title: title.into(),
             message: message.into(),
@@ -489,11 +482,7 @@ impl ConfirmModal {
     }
 
     #[must_use]
-    pub fn with_option(
-        mut self,
-        label: impl Into<String>,
-        default_checked: bool,
-    ) -> Self {
+    pub fn with_option(mut self, label: impl Into<String>, default_checked: bool) -> Self {
         self.option_label = Some(label.into());
         self.option_checked = default_checked;
         self
@@ -643,13 +632,7 @@ mod tests {
             FormKind::AddSecret,
             vec![
                 FormField::text("key", "Key", "", true, ""),
-                FormField::select(
-                    "kind",
-                    "Kind",
-                    vec!["user".into(), "infra".into()],
-                    0,
-                    "",
-                ),
+                FormField::select("kind", "Kind", vec!["user".into(), "infra".into()], 0, ""),
                 FormField::secret("value", "Value", true, ""),
                 FormField::toggle("block_images", "Block images", true, ""),
                 FormField::csv("tags", "Tags", "", false, ""),
@@ -657,7 +640,10 @@ mod tests {
         );
 
         // Missing required key fails validation.
-        assert!(matches!(form.handle_key(press(KeyCode::Enter)), FormKeyResult::KeepOpen));
+        assert!(matches!(
+            form.handle_key(press(KeyCode::Enter)),
+            FormKeyResult::KeepOpen
+        ));
         assert!(form.error.as_deref().unwrap().contains("Key"));
 
         // Type key, switch to kind, select infra, type secret, toggle block_images, add tags.
@@ -709,6 +695,9 @@ mod tests {
             parse_arg_list(r#"-y "@acme/mcp" --msg 'hello world' --flag"#),
             vec!["-y", "@acme/mcp", "--msg", "hello world", "--flag"]
         );
-        assert_eq!(parse_csv_list("one, two , ,three"), vec!["one", "two", "three"]);
+        assert_eq!(
+            parse_csv_list("one, two , ,three"),
+            vec!["one", "two", "three"]
+        );
     }
 }

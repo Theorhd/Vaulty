@@ -945,7 +945,10 @@ transport = "http"
                 enabled: true,
                 transport: TransportKind::Stdio,
                 command: Some("node".into()),
-                args: vec!["/state/mcp-packages/github/node_modules/pkg/index.js".into(), "--flag".into()],
+                args: vec![
+                    "/state/mcp-packages/github/node_modules/pkg/index.js".into(),
+                    "--flag".into(),
+                ],
                 env: BTreeMap::new(),
                 url: None,
                 headers: BTreeMap::new(),

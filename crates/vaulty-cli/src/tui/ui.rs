@@ -16,9 +16,7 @@ use crate::npm_installer::is_npx_command;
 use super::app::{
     help_lines_for, ActiveModal, AppState, ClientsFocus, PairingModal, TuiTab, UnlockModal,
 };
-use super::forms::{
-    AssetInspectModal, ConfirmModal, FormModal, HelpModal, SelectModal,
-};
+use super::forms::{AssetInspectModal, ConfirmModal, FormModal, HelpModal, SelectModal};
 
 const BORDER_STYLE: Style = Style::new().fg(Color::DarkGray);
 const FOCUSED_BORDER_STYLE: Style = Style::new().fg(Color::Cyan);
@@ -183,7 +181,9 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 Style::default().fg(Color::Reset)
             },
         ),
-        Span::raw(format!("   |   Category: {cat_label}   |   View: {trend_label}{refresh_label}")),
+        Span::raw(format!(
+            "   |   Category: {cat_label}   |   View: {trend_label}{refresh_label}"
+        )),
     ]);
     let filter_block = Block::default()
         .borders(Borders::ALL)
@@ -240,7 +240,10 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                     Cell::from(truncate_chars(&entry.name, 22)),
                     Cell::from(entry.category.label()),
                     Cell::from(entry.install.mode_label()),
-                    Cell::from(Span::styled(status_label, Style::default().fg(status_color))),
+                    Cell::from(Span::styled(
+                        status_label,
+                        Style::default().fg(status_color),
+                    )),
                 ])
             })
             .collect();
@@ -260,9 +263,8 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         .row_highlight_style(SELECTED_STYLE)
         .highlight_symbol("> ");
 
-        let mut state = TableState::default().with_selected(Some(
-            app.selected_hub.min(filtered.len().saturating_sub(1)),
-        ));
+        let mut state = TableState::default()
+            .with_selected(Some(app.selected_hub.min(filtered.len().saturating_sub(1))));
         frame.render_stateful_widget(table, panes[0], &mut state);
     }
 
@@ -396,9 +398,11 @@ fn render_servers_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             .style(HEADER_STYLE)
             .height(1)
     } else {
-        Row::new(vec!["Name", "State", "On", "Mode", "Tools", "Latency", "Info"])
-            .style(HEADER_STYLE)
-            .height(1)
+        Row::new(vec![
+            "Name", "State", "On", "Mode", "Tools", "Latency", "Info",
+        ])
+        .style(HEADER_STYLE)
+        .height(1)
     };
 
     let rows: Vec<Row<'_>> = names
@@ -726,9 +730,16 @@ fn render_secrets_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             .style(HEADER_STYLE)
             .height(1)
     } else {
-        Row::new(vec!["Key", "Kind", "Label", "Allowed Tools", "Approval", "Stored"])
-            .style(HEADER_STYLE)
-            .height(1)
+        Row::new(vec![
+            "Key",
+            "Kind",
+            "Label",
+            "Allowed Tools",
+            "Approval",
+            "Stored",
+        ])
+        .style(HEADER_STYLE)
+        .height(1)
     };
 
     let rows: Vec<Row<'_>> = app
@@ -1155,10 +1166,7 @@ fn render_system_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         };
         let tunnel_state = if st.tunnel.active {
             Span::styled(
-                st.tunnel
-                    .public_url
-                    .as_deref()
-                    .unwrap_or("active"),
+                st.tunnel.public_url.as_deref().unwrap_or("active"),
                 Style::default().fg(Color::Green),
             )
         } else {
@@ -1189,7 +1197,9 @@ fn render_system_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ]),
             Line::from(vec![
                 Span::styled("Actions:  ", HEADER_STYLE),
-                Span::raw("[s] Start  [x] Stop  [c] Reload Config  [d] Run Doctor  [l/u] Lock/Unlock"),
+                Span::raw(
+                    "[s] Start  [x] Stop  [c] Reload Config  [d] Run Doctor  [l/u] Lock/Unlock",
+                ),
             ]),
         ]
     } else {
@@ -1391,7 +1401,14 @@ fn render_form_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
         let req_mark = if field.required { "*" } else { " " };
         let mut spans = vec![
             Span::styled(req_mark, Style::default().fg(Color::Yellow)),
-            Span::styled(label, if focused { HEADER_STYLE } else { Style::default() }),
+            Span::styled(
+                label,
+                if focused {
+                    HEADER_STYLE
+                } else {
+                    Style::default()
+                },
+            ),
             Span::styled(format!(" {value} "), field_style(focused)),
         ];
         if !field.hint.is_empty() && popup.width >= 60 {
@@ -1433,10 +1450,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, modal: &ConfirmModal, area: Rect)
     let popup = centered_rect(64, height, area);
     frame.render_widget(Clear, popup);
 
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(modal.message.as_str()),
-    ];
+    let mut lines = vec![Line::from(""), Line::from(modal.message.as_str())];
     if let Some(ref label) = modal.option_label {
         let check = if modal.option_checked { "[x]" } else { "[ ]" };
         lines.push(Line::from(""));
@@ -1456,9 +1470,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, modal: &ConfirmModal, area: Rect)
         .border_style(Style::default().fg(Color::Red))
         .title(format!(" {} ", modal.title));
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
         popup,
     );
 }
@@ -1477,7 +1489,11 @@ fn render_select_modal(frame: &mut Frame<'_>, modal: &SelectModal, area: Rect) {
                 super::forms::SelectKind::ToggleProfileServer { .. }
                     | super::forms::SelectKind::ToggleProfileAsset { .. }
             ) {
-                if opt.checked { "[x] " } else { "[ ] " }
+                if opt.checked {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
             } else {
                 "  "
             };
@@ -1522,7 +1538,9 @@ fn render_asset_inspect_modal(frame: &mut Frame<'_>, modal: &AssetInspectModal, 
             .map(|l| Line::from(l.to_string()))
             .collect();
         frame.render_widget(
-            Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
             popup,
         );
         return;
@@ -1536,7 +1554,11 @@ fn render_asset_inspect_modal(frame: &mut Frame<'_>, modal: &AssetInspectModal, 
         )));
     }
     if modal.sensitive {
-        let state = if modal.reveal_sensitive { "ALLOWED" } else { "HIDDEN" };
+        let state = if modal.reveal_sensitive {
+            "ALLOWED"
+        } else {
+            "HIDDEN"
+        };
         lines.push(Line::from(Span::styled(
             format!("Sensitive asset — preview {state} (press [r] to toggle)"),
             Style::default().fg(Color::Yellow),

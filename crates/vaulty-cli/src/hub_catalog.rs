@@ -126,10 +126,22 @@ impl HubSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HubInstallSpec {
-    Npm { package: String, #[serde(default)] args: Vec<String> },
-    Command { command: String, #[serde(default)] args: Vec<String> },
-    RemoteHttp { url: String },
-    RemoteSse { url: String },
+    Npm {
+        package: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    Command {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    RemoteHttp {
+        url: String,
+    },
+    RemoteSse {
+        url: String,
+    },
 }
 
 impl HubInstallSpec {
@@ -432,7 +444,11 @@ fn sort_entries(entries: &mut [HubEntry]) {
         b.featured
             .cmp(&a.featured)
             .then_with(|| rank_a.cmp(&rank_b))
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
     });
 }
 
@@ -623,93 +639,85 @@ pub fn parse_registry_response(raw_json: &str) -> anyhow::Result<(Vec<HubEntry>,
 }
 
 fn normalize_registry_server(srv: RegistryServer) -> Option<HubEntry> {
-    let (install, env_vars, headers, pkg_version) = if let Some(pkg) = srv
-        .packages
-        .iter()
-        .find(|p| p.registry_type.eq_ignore_ascii_case("npm") && !p.identifier.trim().is_empty())
-    {
-        let envs = pkg
-            .environment_variables
-            .iter()
-            .map(|e| HubEnvVar {
-                name: e.name.clone(),
-                description: e.description.clone().unwrap_or_default(),
-                required: e.is_required,
-                is_secret: e.is_secret,
-                default_value: e.default.clone(),
-                secret_key_hint: None,
-            })
-            .collect();
-        (
-            HubInstallSpec::Npm {
-                package: pkg.identifier.clone(),
-                args: Vec::new(),
-            },
-            envs,
-            Vec::new(),
-            pkg.version.clone(),
-        )
-    } else if let Some(pkg) = srv
-        .packages
-        .iter()
-        .find(|p| p.registry_type.eq_ignore_ascii_case("pypi") && !p.identifier.trim().is_empty())
-    {
-        let envs = pkg
-            .environment_variables
-            .iter()
-            .map(|e| HubEnvVar {
-                name: e.name.clone(),
-                description: e.description.clone().unwrap_or_default(),
-                required: e.is_required,
-                is_secret: e.is_secret,
-                default_value: e.default.clone(),
-                secret_key_hint: None,
-            })
-            .collect();
-        (
-            HubInstallSpec::Command {
-                command: "uvx".to_string(),
-                args: vec![pkg.identifier.clone()],
-            },
-            envs,
-            Vec::new(),
-            pkg.version.clone(),
-        )
-    } else {
-        let remote = srv.remotes.iter().find(|r| {
-            let url = r.url.trim();
-            url.starts_with("http://") || url.starts_with("https://")
-        })?;
-        let is_sse = remote.remote_type.eq_ignore_ascii_case("sse");
-        let spec = if is_sse {
-            HubInstallSpec::RemoteSse {
-                url: remote.url.clone(),
-            }
+    let (install, env_vars, headers, pkg_version) =
+        if let Some(pkg) = srv.packages.iter().find(|p| {
+            p.registry_type.eq_ignore_ascii_case("npm") && !p.identifier.trim().is_empty()
+        }) {
+            let envs = pkg
+                .environment_variables
+                .iter()
+                .map(|e| HubEnvVar {
+                    name: e.name.clone(),
+                    description: e.description.clone().unwrap_or_default(),
+                    required: e.is_required,
+                    is_secret: e.is_secret,
+                    default_value: e.default.clone(),
+                    secret_key_hint: None,
+                })
+                .collect();
+            (
+                HubInstallSpec::Npm {
+                    package: pkg.identifier.clone(),
+                    args: Vec::new(),
+                },
+                envs,
+                Vec::new(),
+                pkg.version.clone(),
+            )
+        } else if let Some(pkg) = srv.packages.iter().find(|p| {
+            p.registry_type.eq_ignore_ascii_case("pypi") && !p.identifier.trim().is_empty()
+        }) {
+            let envs = pkg
+                .environment_variables
+                .iter()
+                .map(|e| HubEnvVar {
+                    name: e.name.clone(),
+                    description: e.description.clone().unwrap_or_default(),
+                    required: e.is_required,
+                    is_secret: e.is_secret,
+                    default_value: e.default.clone(),
+                    secret_key_hint: None,
+                })
+                .collect();
+            (
+                HubInstallSpec::Command {
+                    command: "uvx".to_string(),
+                    args: vec![pkg.identifier.clone()],
+                },
+                envs,
+                Vec::new(),
+                pkg.version.clone(),
+            )
         } else {
-            HubInstallSpec::RemoteHttp {
-                url: remote.url.clone(),
-            }
+            let remote = srv.remotes.iter().find(|r| {
+                let url = r.url.trim();
+                url.starts_with("http://") || url.starts_with("https://")
+            })?;
+            let is_sse = remote.remote_type.eq_ignore_ascii_case("sse");
+            let spec = if is_sse {
+                HubInstallSpec::RemoteSse {
+                    url: remote.url.clone(),
+                }
+            } else {
+                HubInstallSpec::RemoteHttp {
+                    url: remote.url.clone(),
+                }
+            };
+            let hdrs = remote
+                .headers
+                .iter()
+                .map(|h| HubHeader {
+                    name: h.name.clone(),
+                    description: h.description.clone().unwrap_or_default(),
+                    required: h.is_required,
+                    is_secret: h.is_secret,
+                    secret_key_hint: None,
+                })
+                .collect();
+            (spec, Vec::new(), hdrs, None)
         };
-        let hdrs = remote
-            .headers
-            .iter()
-            .map(|h| HubHeader {
-                name: h.name.clone(),
-                description: h.description.clone().unwrap_or_default(),
-                required: h.is_required,
-                is_secret: h.is_secret,
-                secret_key_hint: None,
-            })
-            .collect();
-        (spec, Vec::new(), hdrs, None)
-    };
 
-    let publisher = srv
-        .name
-        .split('/')
-        .next()
-        .unwrap_or("registry")
-        .to_string();
+    let publisher = srv.name.split('/').next().unwrap_or("registry").to_string();
     let display_name = srv
         .title
         .filter(|t| !t.trim().is_empty())
@@ -813,7 +821,11 @@ mod tests {
 
         let mut ids = HashSet::new();
         for entry in &entries {
-            assert!(ids.insert(entry.id.clone()), "duplicate hub id: {}", entry.id);
+            assert!(
+                ids.insert(entry.id.clone()),
+                "duplicate hub id: {}",
+                entry.id
+            );
             let mut cfg = Config::default();
             cfg.servers
                 .insert(entry.id.clone(), entry.install.to_server_config(true));

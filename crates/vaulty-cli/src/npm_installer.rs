@@ -433,7 +433,14 @@ pub async fn install_local_npm_mcp(
 
     let resolved = resolve_installed_package(&staging_dir, spec)?;
     let final_dir = paths.mcp_package_dir(server_name);
-    atomic_swap_dir(&staging_dir, &final_dir, &packages_root, server_name, pid, nonce)?;
+    atomic_swap_dir(
+        &staging_dir,
+        &final_dir,
+        &packages_root,
+        server_name,
+        pid,
+        nonce,
+    )?;
     staging_guard.disarm();
 
     let final_bin_path = final_dir.join(&resolved.relative_bin_path);
@@ -513,8 +520,12 @@ fn resolve_installed_package(
     let node_modules_dir = staging_dir.join("node_modules");
     let pkg_dir = node_modules_dir.join(package_name_to_rel_path(&package_name)?);
     let pkg_json_path = pkg_dir.join("package.json");
-    let pkg_raw = fs::read_to_string(&pkg_json_path)
-        .with_context(|| format!("failed to read installed package metadata at {}", pkg_json_path.display()))?;
+    let pkg_raw = fs::read_to_string(&pkg_json_path).with_context(|| {
+        format!(
+            "failed to read installed package metadata at {}",
+            pkg_json_path.display()
+        )
+    })?;
     let pkg: InstalledPackageJson = serde_json::from_str(&pkg_raw)
         .with_context(|| format!("failed to parse {}", pkg_json_path.display()))?;
 
@@ -570,7 +581,9 @@ fn resolve_installed_package(
 
     #[cfg(windows)]
     if !run_with_node {
-        let cmd_shim = node_modules_dir.join(".bin").join(format!("{bin_name}.cmd"));
+        let cmd_shim = node_modules_dir
+            .join(".bin")
+            .join(format!("{bin_name}.cmd"));
         if cmd_shim.is_file() {
             relative_bin_path = PathBuf::from("node_modules")
                 .join(".bin")
@@ -654,7 +667,10 @@ fn resolve_bin_target(
     }
 }
 
-fn resolve_from_dot_bin(node_modules_dir: &Path, bin_name: &str) -> anyhow::Result<(String, PathBuf)> {
+fn resolve_from_dot_bin(
+    node_modules_dir: &Path,
+    bin_name: &str,
+) -> anyhow::Result<(String, PathBuf)> {
     if bin_name.is_empty()
         || bin_name.contains('/')
         || bin_name.contains('\\')
@@ -849,8 +865,14 @@ mod tests {
 
     #[test]
     fn parses_supported_and_unsupported_npx_invocations() {
-        assert_eq!(parse_npx_invocation("node", &args(&["server.js"])), NpxDetection::NotNpx);
-        assert_eq!(parse_npx_invocation("python3", &args(&["-m", "mcp"])), NpxDetection::NotNpx);
+        assert_eq!(
+            parse_npx_invocation("node", &args(&["server.js"])),
+            NpxDetection::NotNpx
+        );
+        assert_eq!(
+            parse_npx_invocation("python3", &args(&["-m", "mcp"])),
+            NpxDetection::NotNpx
+        );
 
         assert_eq!(
             parse_npx_invocation("npx", &args(&["-y", "@modelcontextprotocol/server-github"])),
@@ -985,9 +1007,11 @@ mod tests {
             fail_with: Some("network offline".into()),
             ..MockNpmRunner::js_single("@acme/mcp", "2.0.0")
         };
-        assert!(install_local_npm_mcp(&paths, "acme", &spec, &failing_runner)
-            .await
-            .is_err());
+        assert!(
+            install_local_npm_mcp(&paths, "acme", &spec, &failing_runner)
+                .await
+                .is_err()
+        );
         let pkg_json = fs::read_to_string(
             paths
                 .mcp_package_dir("acme")
@@ -1074,8 +1098,10 @@ mod tests {
             explicit_bin: None,
             server_args: vec![],
         };
-        assert!(install_local_npm_mcp(&paths, "evil", &evil_spec, &traversal_runner)
-            .await
-            .is_err());
+        assert!(
+            install_local_npm_mcp(&paths, "evil", &evil_spec, &traversal_runner)
+                .await
+                .is_err()
+        );
     }
 }

@@ -417,7 +417,10 @@ fn import_installs_npx_with_fallback_and_respects_npx_flag() {
         String::from_utf8_lossy(&dry.stderr)
     );
     let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
-    assert_eq!(dry_json["local_npm_candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        dry_json["local_npm_candidates"].as_array().unwrap().len(),
+        2
+    );
     assert!(!log_file.exists(), "dry-run must not invoke npm");
 
     // Full import installs `good` locally and falls back to npx for `flaky` with a warning.
@@ -441,7 +444,10 @@ fn import_installs_npx_with_fallback_and_respects_npx_flag() {
         String::from_utf8_lossy(&imp.stderr)
     );
     let imp_json: Value = serde_json::from_slice(&imp.stdout).unwrap();
-    assert_eq!(imp_json["installed_local_servers"], serde_json::json!(["good"]));
+    assert_eq!(
+        imp_json["installed_local_servers"],
+        serde_json::json!(["good"])
+    );
     assert_eq!(imp_json["warnings"].as_array().unwrap().len(), 1);
 
     let cfg = Config::load_from(&paths.config_file()).unwrap();

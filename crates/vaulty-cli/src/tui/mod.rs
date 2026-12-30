@@ -358,8 +358,7 @@ async fn load_local_data(paths: &VaultyPaths, msg_tx: &mpsc::Sender<BackendMessa
     }
 
     let paths_clone = paths.clone();
-    if let Ok(entries) =
-        tokio::task::spawn_blocking(move || load_local_catalog(&paths_clone)).await
+    if let Ok(entries) = tokio::task::spawn_blocking(move || load_local_catalog(&paths_clone)).await
     {
         let _ = msg_tx.send(BackendMessage::HubCatalog(entries)).await;
     }
@@ -770,9 +769,7 @@ async fn handle_action(
                 Ok(IpcResponse::Ok { data }) => {
                     match serde_json::from_value::<AssetShowResponse>(data) {
                         Ok(resp) => {
-                            let _ = msg_tx
-                                .send(BackendMessage::AssetInspectLoaded(resp))
-                                .await;
+                            let _ = msg_tx.send(BackendMessage::AssetInspectLoaded(resp)).await;
                         }
                         Err(err) => {
                             let _ = msg_tx
@@ -898,7 +895,11 @@ async fn handle_action(
             match ipc_request_with_timeout(endpoint, &req, IPC_LONG_TIMEOUT).await {
                 Ok(IpcResponse::Ok { data }) => {
                     if let Ok(rep) = serde_json::from_value::<ImportAssetsReport>(data) {
-                        let prefix = if dry_run { "Dry-run import" } else { "Imported" };
+                        let prefix = if dry_run {
+                            "Dry-run import"
+                        } else {
+                            "Imported"
+                        };
                         let msg = format!(
                             "{prefix} {} asset(s) ({} skipped, {} conflicts)",
                             rep.imported.len(),
@@ -1483,14 +1484,14 @@ mod tests {
             }],
         });
 
-        app.apply_message(BackendMessage::DoctorReport(DoctorReport::from_checks(vec![
-            DoctorCheck {
+        app.apply_message(BackendMessage::DoctorReport(DoctorReport::from_checks(
+            vec![DoctorCheck {
                 name: "Vault & Keyring".to_string(),
                 status: CheckStatus::Ok,
                 message: "ready".to_string(),
                 hint: None,
-            },
-        ])));
+            }],
+        )));
 
         app
     }
@@ -1537,8 +1538,12 @@ mod tests {
                         TuiTab::Logs => {
                             assert!(rendered.contains("APPROVED") || rendered.contains("daemon"));
                         }
-                        TuiTab::System => assert!(rendered.contains("RUNNING") || rendered.contains("Vault")),
-                        TuiTab::Hub => assert!(rendered.contains("MCP Hub") || rendered.contains("Filesystem")),
+                        TuiTab::System => {
+                            assert!(rendered.contains("RUNNING") || rendered.contains("Vault"))
+                        }
+                        TuiTab::Hub => {
+                            assert!(rendered.contains("MCP Hub") || rendered.contains("Filesystem"))
+                        }
                     }
                 }
             }
@@ -1683,7 +1688,11 @@ mod tests {
         ));
         assert!(matches!(
             app.handle_key(press(KeyCode::Enter)),
-            Some(TuiAction::ImportServers { dry_run: false, npx: false, .. })
+            Some(TuiAction::ImportServers {
+                dry_run: false,
+                npx: false,
+                ..
+            })
         ));
     }
 

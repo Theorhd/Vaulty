@@ -941,7 +941,10 @@ impl AppState {
         if self.config.profiles.contains_key("cloud-safe") {
             "cloud-safe".to_string()
         } else if !self.config.tunnel.profile.is_empty()
-            && self.config.profiles.contains_key(&self.config.tunnel.profile)
+            && self
+                .config
+                .profiles
+                .contains_key(&self.config.tunnel.profile)
             && self.config.tunnel.profile != "default"
         {
             self.config.tunnel.profile.clone()
@@ -1465,7 +1468,8 @@ impl AppState {
                     let file = inspect.files.get(inspect.selected)?;
                     if inspect.sensitive && !inspect.reveal_sensitive {
                         inspect.error = Some(
-                            "Sensitive asset: press [r] to allow viewing file contents.".to_string(),
+                            "Sensitive asset: press [r] to allow viewing file contents."
+                                .to_string(),
                         );
                         ModalOutcome::None
                     } else {
@@ -1517,7 +1521,8 @@ impl AppState {
                     (&self.modal, &action),
                     (
                         Some(ActiveModal::Select(_)),
-                        TuiAction::ToggleProfileServer { .. } | TuiAction::ToggleProfileAsset { .. }
+                        TuiAction::ToggleProfileServer { .. }
+                            | TuiAction::ToggleProfileAsset { .. }
                     )
                 );
                 if !keep_select_open {
@@ -1565,10 +1570,7 @@ impl AppState {
                         .and_then(|idx| HubCategory::ALL.get(idx + 1).copied()),
                 };
                 self.selected_hub = 0;
-                let label = self
-                    .hub_category
-                    .map(HubCategory::label)
-                    .unwrap_or("All");
+                let label = self.hub_category.map(HubCategory::label).unwrap_or("All");
                 self.set_toast(format!("Hub category: {label}"), false);
                 None
             }
@@ -1932,18 +1934,20 @@ impl AppState {
                     reveal_sensitive: false,
                 })
             }
-            KeyCode::Char('s') => self.assets.get(self.selected_asset).map(|a| {
-                TuiAction::SyncAssets {
-                    id: Some(a.id.clone()),
-                    kind: None,
-                    clients: Vec::new(),
-                    project: None,
-                    all_projects: true,
-                    dry_run: false,
-                    force: false,
-                    prune: false,
-                }
-            }),
+            KeyCode::Char('s') => {
+                self.assets
+                    .get(self.selected_asset)
+                    .map(|a| TuiAction::SyncAssets {
+                        id: Some(a.id.clone()),
+                        kind: None,
+                        clients: Vec::new(),
+                        project: None,
+                        all_projects: true,
+                        dry_run: false,
+                        force: false,
+                        prune: false,
+                    })
+            }
             KeyCode::Char('S') => Some(TuiAction::SyncAssets {
                 id: None,
                 kind: None,
@@ -1971,10 +1975,7 @@ impl AppState {
                     .iter()
                     .filter(|s| {
                         s.asset_id == asset_id
-                            && matches!(
-                                s.drift,
-                                DriftStatus::LocalModified | DriftStatus::Conflict
-                            )
+                            && matches!(s.drift, DriftStatus::LocalModified | DriftStatus::Conflict)
                     })
                     .map(|s| s.client_id.clone())
                     .collect();
@@ -2039,7 +2040,10 @@ impl AppState {
                 self.modal = Some(ActiveModal::Confirm(
                     ConfirmModal::simple(
                         "Remove Asset",
-                        format!("Permanently delete encrypted asset '{}' from Vaulty?", asset.id),
+                        format!(
+                            "Permanently delete encrypted asset '{}' from Vaulty?",
+                            asset.id
+                        ),
                         ConfirmKind::RemoveAsset {
                             asset_id: asset.id.clone(),
                         },
@@ -2197,8 +2201,20 @@ fn build_add_server_form() -> FormModal {
                 0,
                 "Space/arrows",
             ),
-            FormField::text("target", "Command / URL", "", true, "e.g. npx or https://..."),
-            FormField::text("args", "Args", "", false, "space-separated, e.g. -y @scope/pkg"),
+            FormField::text(
+                "target",
+                "Command / URL",
+                "",
+                true,
+                "e.g. npx or https://...",
+            ),
+            FormField::text(
+                "args",
+                "Args",
+                "",
+                false,
+                "space-separated, e.g. -y @scope/pkg",
+            ),
             FormField::csv("env", "Env (KEY=VAL)", "", false, "comma-separated"),
             FormField::csv("headers", "Headers (KEY=VAL)", "", false, "comma-separated"),
             FormField::select(
@@ -2208,10 +2224,21 @@ fn build_add_server_form() -> FormModal {
                 0,
                 "",
             ),
-            FormField::text("idle_timeout", "Idle timeout (s)", "300", false, "0 disables"),
+            FormField::text(
+                "idle_timeout",
+                "Idle timeout (s)",
+                "300",
+                false,
+                "0 disables",
+            ),
             FormField::text("profile", "Profile", "default", false, "optional"),
             FormField::toggle("enabled", "Enabled", true, ""),
-            FormField::toggle("npx", "Keep npx (no local install)", false, "opt-out of local npm"),
+            FormField::toggle(
+                "npx",
+                "Keep npx (no local install)",
+                false,
+                "opt-out of local npm",
+            ),
         ],
     )
 }
@@ -2225,15 +2252,14 @@ fn build_edit_server_form(name: &str, srv: &vaulty_core::config::ServerConfig) -
     let (target, args_str) = match srv.transport {
         TransportKind::Stdio => {
             if let Some(ref npm) = srv.managed_npm {
-                (
-                    format!("npx ({})", npm.package),
-                    npm.server_args.join(" "),
-                )
+                (format!("npx ({})", npm.package), npm.server_args.join(" "))
             } else {
                 (srv.command.clone().unwrap_or_default(), srv.args.join(" "))
             }
         }
-        TransportKind::Http | TransportKind::Sse => (srv.url.clone().unwrap_or_default(), String::new()),
+        TransportKind::Http | TransportKind::Sse => {
+            (srv.url.clone().unwrap_or_default(), String::new())
+        }
     };
     let env_csv = srv
         .env
@@ -2268,10 +2294,22 @@ fn build_edit_server_form(name: &str, srv: &vaulty_core::config::ServerConfig) -
                 transport_idx,
                 "",
             ),
-            FormField::text("target", "Command / URL", target, true, "leave npx (...) to keep"),
+            FormField::text(
+                "target",
+                "Command / URL",
+                target,
+                true,
+                "leave npx (...) to keep",
+            ),
             FormField::text("args", "Args", args_str, false, "space-separated"),
             FormField::csv("env", "Env (KEY=VAL)", env_csv, false, "comma-separated"),
-            FormField::csv("headers", "Headers (KEY=VAL)", headers_csv, false, "comma-separated"),
+            FormField::csv(
+                "headers",
+                "Headers (KEY=VAL)",
+                headers_csv,
+                false,
+                "comma-separated",
+            ),
             FormField::select(
                 "lifecycle",
                 "Lifecycle",
@@ -2301,9 +2339,20 @@ fn build_import_servers_form() -> FormModal {
         "Import Servers from Local Clients",
         FormKind::ImportServers,
         vec![
-            FormField::csv("clients", "Client IDs", "", false, "empty = all detected clients"),
+            FormField::csv(
+                "clients",
+                "Client IDs",
+                "",
+                false,
+                "empty = all detected clients",
+            ),
             FormField::toggle("dry_run", "Dry run", false, "preview without saving"),
-            FormField::toggle("npx", "Keep npx (no local install)", false, "skip local npm install"),
+            FormField::toggle(
+                "npx",
+                "Keep npx (no local install)",
+                false,
+                "skip local npm install",
+            ),
         ],
     )
 }
@@ -2315,7 +2364,13 @@ fn build_connect_client_form(client_id: &str, default_profile: &str) -> FormModa
             client_id: client_id.to_string(),
         },
         vec![
-            FormField::text("profile", "Profile", default_profile, false, "or set Server below"),
+            FormField::text(
+                "profile",
+                "Profile",
+                default_profile,
+                false,
+                "or set Server below",
+            ),
             FormField::text("server", "Single server", "", false, "optional override"),
             FormField::select(
                 "mode",
@@ -2343,7 +2398,13 @@ fn build_pair_cloud_form(default_profile: &str) -> FormModal {
         FormKind::PairCloud,
         vec![
             FormField::text("profile", "Profile", default_profile, true, ""),
-            FormField::text("ttl", "TTL (seconds)", DEFAULT_PAIRING_TTL_SECS.to_string(), true, ""),
+            FormField::text(
+                "ttl",
+                "TTL (seconds)",
+                DEFAULT_PAIRING_TTL_SECS.to_string(),
+                true,
+                "",
+            ),
         ],
     )
 }
@@ -2354,17 +2415,17 @@ fn build_add_secret_form() -> FormModal {
         FormKind::AddSecret,
         vec![
             FormField::text("key", "Key", "", true, "no '{', '}', ':', whitespace"),
-            FormField::select(
-                "kind",
-                "Kind",
-                vec!["user".into(), "infra".into()],
-                0,
-                "",
-            ),
+            FormField::select("kind", "Kind", vec!["user".into(), "infra".into()], 0, ""),
             FormField::secret("value", "Value", true, "masked & zeroized"),
             FormField::text("label", "Description", "", false, "user secrets"),
             FormField::csv("tags", "Tags", "", false, "comma-separated"),
-            FormField::csv("allowed_tools", "Allowed tools", "", false, "e.g. playwright:fill"),
+            FormField::csv(
+                "allowed_tools",
+                "Allowed tools",
+                "",
+                false,
+                "e.g. playwright:fill",
+            ),
             FormField::select(
                 "approval",
                 "Approval mode",
@@ -2397,7 +2458,13 @@ fn build_edit_secret_form(row: &SecretRow) -> FormModal {
         vec![
             FormField::secret("value", "New value", false, "leave empty to keep existing"),
             FormField::text("label", "Description", desc, false, "user secrets"),
-            FormField::csv("tags", "Tags", row.tags.join(", "), false, "comma-separated"),
+            FormField::csv(
+                "tags",
+                "Tags",
+                row.tags.join(", "),
+                false,
+                "comma-separated",
+            ),
             FormField::csv(
                 "allowed_tools",
                 "Allowed tools",
@@ -2530,7 +2597,13 @@ fn build_import_assets_form() -> FormModal {
 
 fn build_install_hub_form(entry: &HubEntry) -> FormModal {
     let mut fields = vec![
-        FormField::text("name", "Server alias", entry.id.clone(), true, "name in config.toml"),
+        FormField::text(
+            "name",
+            "Server alias",
+            entry.id.clone(),
+            true,
+            "name in config.toml",
+        ),
         FormField::text("profile", "Profile", "default", true, ""),
         FormField::toggle(
             "npx",
@@ -2543,7 +2616,12 @@ fn build_install_hub_form(entry: &HubEntry) -> FormModal {
     for v in &entry.env_vars {
         let field_id = format!("env:{}", v.name);
         if v.is_secret {
-            fields.push(FormField::secret(field_id, v.name.clone(), v.required, v.description.clone()));
+            fields.push(FormField::secret(
+                field_id,
+                v.name.clone(),
+                v.required,
+                v.description.clone(),
+            ));
         } else {
             fields.push(FormField::text(
                 field_id,
@@ -2557,9 +2635,20 @@ fn build_install_hub_form(entry: &HubEntry) -> FormModal {
     for h in &entry.headers {
         let field_id = format!("hdr:{}", h.name);
         if h.is_secret {
-            fields.push(FormField::secret(field_id, h.name.clone(), h.required, h.description.clone()));
+            fields.push(FormField::secret(
+                field_id,
+                h.name.clone(),
+                h.required,
+                h.description.clone(),
+            ));
         } else {
-            fields.push(FormField::text(field_id, h.name.clone(), "", h.required, h.description.clone()));
+            fields.push(FormField::text(
+                field_id,
+                h.name.clone(),
+                "",
+                h.required,
+                h.description.clone(),
+            ));
         }
     }
 
