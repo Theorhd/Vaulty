@@ -1365,6 +1365,7 @@ mod tests {
             headers: BTreeMap::new(),
             lifecycle,
             idle_timeout_secs: 300,
+            managed_npm: None,
         }
     }
 
@@ -2063,6 +2064,7 @@ mod tests {
                 servers: vec!["alpha".to_string()],
                 expose_user_secrets: true,
                 tools: BTreeMap::new(),
+                assets: Vec::new(),
             },
         );
 

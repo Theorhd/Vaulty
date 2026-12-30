@@ -5,6 +5,7 @@ members = [
     "crates/vaulty-vault",
     "crates/vaulty-mcp",
     "crates/vaulty-clients",
+    "crates/vaulty-assets",
     "crates/vaulty-cli",
     "crates/vaulty-remote",
 ]

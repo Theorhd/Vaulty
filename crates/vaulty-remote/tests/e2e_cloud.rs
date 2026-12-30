@@ -237,6 +237,7 @@ async fn full_cloud_oauth_pkce_blind_injection_loopback_approval_and_dlp_e2e() {
             headers: BTreeMap::new(),
             lifecycle: LifecycleMode::Shared,
             idle_timeout_secs: 300,
+            managed_npm: None,
         },
     );
     cfg.profiles.insert(
@@ -245,6 +246,7 @@ async fn full_cloud_oauth_pkce_blind_injection_loopback_approval_and_dlp_e2e() {
             servers: vec!["browser".to_string()],
             expose_user_secrets: true,
             tools: BTreeMap::new(),
+            assets: Vec::new(),
         },
     );
     cfg.profiles.insert(
@@ -253,6 +255,7 @@ async fn full_cloud_oauth_pkce_blind_injection_loopback_approval_and_dlp_e2e() {
             servers: vec!["browser".to_string()],
             expose_user_secrets: false,
             tools: BTreeMap::new(),
+            assets: Vec::new(),
         },
     );
     cfg.user_secrets.insert(

@@ -2321,6 +2321,7 @@ mod tests {
             headers: BTreeMap::new(),
             lifecycle: Default::default(),
             idle_timeout_secs: 0,
+            managed_npm: None,
         }
     }
 
@@ -2347,6 +2348,7 @@ mod tests {
                 servers: vec!["safe_srv".into(), "secret_srv".into()],
                 expose_user_secrets: true,
                 tools: BTreeMap::new(),
+                assets: Vec::new(),
             },
         );
         config.profiles.insert(
@@ -2355,6 +2357,7 @@ mod tests {
                 servers: vec!["safe_srv".into()],
                 expose_user_secrets: true,
                 tools: BTreeMap::new(),
+                assets: Vec::new(),
             },
         );
         config.profiles.insert(
@@ -2363,6 +2366,7 @@ mod tests {
                 servers: vec!["secret_srv".into()],
                 expose_user_secrets: false,
                 tools: BTreeMap::new(),
+                assets: Vec::new(),
             },
         );
         config.user_secrets.insert(
@@ -3742,6 +3746,7 @@ mod tests {
                 servers: vec!["safe_srv".into()],
                 expose_user_secrets: true,
                 tools: BTreeMap::new(),
+                assets: Vec::new(),
             },
         );
         let mut cloud_tools = BTreeMap::new();
@@ -3758,6 +3763,7 @@ mod tests {
                 servers: vec!["safe_srv".into()],
                 expose_user_secrets: false,
                 tools: cloud_tools,
+                assets: Vec::new(),
             },
         );
         config.user_secrets.insert(

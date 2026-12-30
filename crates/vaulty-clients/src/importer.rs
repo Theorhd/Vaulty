@@ -282,6 +282,231 @@ pub fn backup_client_file(
     Ok(Some(backup_path))
 }
 
+/// Non-secret metadata describing a potential plaintext secret found in text content.
+/// Never stores the matched secret value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretTextFinding {
+    pub line: usize,
+    pub rule: String,
+}
+
+const TOKEN_PREFIX_RULES: &[(&str, &str, usize)] = &[
+    ("github_pat_", "github_fine_grained_pat", 12),
+    ("ghp_", "github_pat", 12),
+    ("gho_", "github_oauth_token", 12),
+    ("ghs_", "github_server_token", 12),
+    ("sk-proj-", "openai_project_key", 12),
+    ("sk-ant-", "anthropic_api_key", 12),
+    ("sk_live_", "stripe_live_key", 12),
+    ("sk_test_", "stripe_test_key", 12),
+    ("sk-", "api_secret_key_prefix", 20),
+    ("xoxb-", "slack_bot_token", 12),
+    ("xoxp-", "slack_user_token", 12),
+    ("AIza", "google_api_key", 12),
+    ("AKIA", "aws_access_key_id", 12),
+    ("ASIA", "aws_temp_access_key_id", 12),
+];
+
+fn is_token_word_boundary(line: &str, pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let prev = line.as_bytes()[pos - 1];
+    !prev.is_ascii_alphanumeric() && prev != b'_'
+}
+
+fn looks_like_placeholder_value(val: &str) -> bool {
+    let trimmed = val.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.len() < 8 {
+        return true;
+    }
+    if trimmed.starts_with(INFRA_PREFIX)
+        || trimmed.starts_with("secret://")
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("{{")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "changeme"
+            | "change-me"
+            | "change_me"
+            | "your_api_key"
+            | "your-api-key"
+            | "your_token"
+            | "your-token"
+            | "placeholder"
+            | "redacted"
+            | "example"
+            | "example_secret"
+            | "replace_me"
+            | "replace-me"
+            | "xxxxxxxx"
+    ) || lower.starts_with("your_")
+        || lower.starts_with("your-")
+        || lower.contains("example")
+        || lower.contains("placeholder")
+}
+
+fn is_code_expression_value(val: &str, sep: char) -> bool {
+    let trimmed = val.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    {
+        return false;
+    }
+    if trimmed.contains(['(', ')', '<', '>', '[', ']', '{', '}']) {
+        return true;
+    }
+    if trimmed.starts_with("self.")
+        || trimmed.starts_with("this.")
+        || trimmed.starts_with("dto.")
+        || trimmed.starts_with("req.")
+        || trimmed.starts_with("res.")
+        || trimmed.starts_with("ctx.")
+        || trimmed.starts_with("cfg.")
+        || trimmed.starts_with("config.")
+        || trimmed.starts_with("env.")
+        || trimmed.starts_with("env::")
+        || trimmed.starts_with("process.env.")
+        || trimmed.starts_with("os.environ")
+        || trimmed.starts_with("std::env")
+    {
+        return true;
+    }
+    if sep == ':' {
+        if matches!(
+            trimmed,
+            "String"
+                | "Secret"
+                | "str"
+                | "bytes"
+                | "Option"
+                | "Vec"
+                | "bool"
+                | "number"
+                | "string"
+                | "any"
+                | "unknown"
+                | "null"
+                | "None"
+                | "undefined"
+                | "true"
+                | "false"
+        ) {
+            return true;
+        }
+        if trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+            && trimmed.bytes().any(|b| b.is_ascii_uppercase())
+            && trimmed.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_assignment(line: &str) -> Option<(&str, char, &str)> {
+    if let Some((k, v)) = line.split_once('=') {
+        let k_trim = k.trim_end();
+        if !k_trim.ends_with(['!', '<', '>', '=']) && !v.starts_with('=') {
+            return Some((k, '=', v));
+        }
+    }
+    if let Some((k, v)) = line.split_once(':') {
+        if !v.starts_with(':') {
+            return Some((k, ':', v));
+        }
+    }
+    None
+}
+
+/// Scans UTF-8 text content for likely plaintext credentials (known token prefixes,
+/// PEM private keys, or sensitive `KEY=value` assignments).
+///
+/// Never returns matched secret values.
+#[must_use]
+pub fn scan_text_for_secrets(text: &str) -> Vec<SecretTextFinding> {
+    let mut findings = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+
+        if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("PRIVATE KEY-----") {
+            findings.push(SecretTextFinding {
+                line: line_no,
+                rule: "pem_private_key".into(),
+            });
+            continue;
+        }
+
+        let mut matched_prefix = false;
+        'rules: for (prefix, rule, min_tail_len) in TOKEN_PREFIX_RULES {
+            let mut search_from = 0;
+            while let Some(rel_pos) = trimmed[search_from..].find(prefix) {
+                let pos = search_from + rel_pos;
+                search_from = pos + prefix.len();
+                if !is_token_word_boundary(trimmed, pos) {
+                    continue;
+                }
+                let tail = &trimmed[pos + prefix.len()..];
+                let token_tail_len = tail
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    .count();
+                if token_tail_len >= *min_tail_len {
+                    findings.push(SecretTextFinding {
+                        line: line_no,
+                        rule: (*rule).into(),
+                    });
+                    matched_prefix = true;
+                    break 'rules;
+                }
+            }
+        }
+        if matched_prefix {
+            continue;
+        }
+
+        if let Some((raw_key, sep, raw_val)) = split_assignment(trimmed) {
+            let key = raw_key
+                .trim()
+                .trim_start_matches("export ")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            let val = raw_val
+                .split(" //")
+                .next()
+                .unwrap_or(raw_val)
+                .split(" #")
+                .next()
+                .unwrap_or(raw_val)
+                .trim()
+                .trim_end_matches([',', ';'])
+                .trim();
+            if !key.is_empty()
+                && !key.contains(' ')
+                && is_sensitive_key(key)
+                && !is_code_expression_value(val, sep)
+                && !looks_like_placeholder_value(val)
+            {
+                findings.push(SecretTextFinding {
+                    line: line_no,
+                    rule: format!("sensitive_assignment:{}", sanitize_secret_key(key)),
+                });
+            }
+        }
+    }
+    findings
+}
+
 /// Backs up the existing target config file (if present) and atomically writes
 /// `plan.patched_contents` via [`write_atomic_secure`].
 pub fn apply_connect_plan(
@@ -313,6 +538,7 @@ mod tests {
             headers: BTreeMap::new(),
             lifecycle: LifecycleMode::Shared,
             idle_timeout_secs: 300,
+            managed_npm: None,
         }
     }
 
@@ -597,5 +823,53 @@ mod tests {
             assert_eq!(parent_mode, 0o755);
             assert_eq!(target_mode, 0o600);
         }
+    }
+
+    #[test]
+    fn scan_text_for_secrets_flags_real_secrets_and_ignores_placeholders() {
+        let content = "\
+# Comment with ghp_1234567890abcdef1234567890
+API_KEY=secret://infra/my_key
+TOKEN=your_api_key_here
+GITHUB_TOKEN=ghp_1234567890abcdef1234567890
+-----BEGIN OPENSSH PRIVATE KEY-----
+DB_PASSWORD=super_secret_prod_password
+";
+        let findings = scan_text_for_secrets(content);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].line, 4);
+        assert_eq!(findings[0].rule, "github_pat");
+        assert_eq!(findings[1].line, 5);
+        assert_eq!(findings[1].rule, "pem_private_key");
+        assert_eq!(findings[2].line, 6);
+        assert!(findings[2].rule.starts_with("sensitive_assignment:"));
+    }
+
+    #[test]
+    fn scan_text_for_secrets_avoids_doc_and_code_false_positives() {
+        let benign = "\
+Template: [task-reviewer-prompt.md](task-reviewer-prompt.md)
+let api_key = \"sk-1234567890abcdef\";
+- `API_KEY=\"sk-real-looking...\"` may be suspicious
+auth_token: Option<String>,
+self.auth_token = Some(token.into());
+auth_token: self.auth_token,
+password: String,   // secret
+password: hashedPassword,
+TOKEN = generateToken();
+token = TEXT_SIZE_MAP.get(alias.upper())
+\"webhook_secret\": \"change-me\",
+CryptoKit supports PKCS#8 (`-----BEGIN PRIVATE KEY-----`).
+";
+        assert!(
+            scan_text_for_secrets(benign).is_empty(),
+            "expected no false positives, got {:?}",
+            scan_text_for_secrets(benign)
+        );
+
+        let real = "\
+OPENAI_API_KEY=\"sk-1234567890abcdefghij\"
+";
+        assert_eq!(scan_text_for_secrets(real).len(), 1);
     }
 }

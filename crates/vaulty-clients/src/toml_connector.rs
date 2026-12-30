@@ -200,6 +200,7 @@ fn parse_toml_server(name: &str, item: &Item, path: &Path) -> Result<ServerConfi
         headers,
         lifecycle: LifecycleMode::Shared,
         idle_timeout_secs: 300,
+        managed_npm: None,
     })
 }
 

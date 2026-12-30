@@ -15,8 +15,8 @@ use vaulty_clients::{
     DetectedClient, JsonConnector, TomlConnector,
 };
 use vaulty_core::config::{
-    ClientBinding, ClientTransportKind, Config, ExposureMode, LifecycleMode, ProfileConfig,
-    ServerConfig, TransportKind, UserSecretPolicy,
+    ClientBinding, ClientTransportKind, Config, ExposureMode, LifecycleMode, ManagedNpmConfig,
+    ProfileConfig, ServerConfig, TransportKind, UserSecretPolicy,
 };
 use vaulty_core::ipc::{
     ApprovalRequestDto, CloudClientSummary, DaemonEvent, DaemonStatusSnapshot, IpcRequest,
@@ -33,11 +33,21 @@ use zeroize::Zeroizing;
 use crate::bridge::{ensure_daemon_running, run_bridge};
 use crate::cli::{
     AddServerArgs, ApproveArgs, CloudCommands, Commands, ConnectArgs, ConnectMode, DisconnectArgs,
-    EditServerArgs, ImportArgs, ProfileCommands, SecretCommands, SecretKindArg, SecretSetArgs,
+    EditServerArgs, HubCommands, HubInstallArgs, HubSourceArg, ImportArgs, NpmCommands,
+    ProfileCommands, SecretCommands, SecretKindArg, SecretSetArgs,
 };
 use crate::daemon::{run_daemon_until_signal, SecretsListResponse, UserSecretMetadata};
 use crate::doctor::{format_doctor_report, run_doctor, DoctorFailed};
+use crate::hub_catalog::{
+    fetch_registry_entries, filter_catalog, load_curated_catalog, load_local_catalog,
+    merge_catalogs, refresh_hub_cache, HubCategory, HubEntry, HubInstallSpec, HubSource,
+};
 use crate::ipc_transport::{parse_ndjson_line, read_ndjson_line, IpcClient, IpcError};
+use crate::npm_installer::{
+    apply_installed_npm, build_local_command_and_args, install_local_npm_mcp,
+    parse_npx_invocation, remove_local_npm_mcp, revert_managed_npm_to_npx, NpxDetection,
+    ParsedNpxSpec, SystemNpmRunner,
+};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(10);
 const IPC_VAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,7 +56,13 @@ fn ipc_timeout_for(req: &IpcRequest) -> Duration {
     match req {
         IpcRequest::UnlockVault { .. }
         | IpcRequest::SetSecret { .. }
-        | IpcRequest::DeleteSecret { .. } => IPC_VAULT_TIMEOUT,
+        | IpcRequest::DeleteSecret { .. }
+        | IpcRequest::AddAsset { .. }
+        | IpcRequest::ImportAssets { .. }
+        | IpcRequest::SyncAssets { .. }
+        | IpcRequest::PullAsset { .. }
+        | IpcRequest::UninstallAsset { .. }
+        | IpcRequest::RemoveAsset { .. } => IPC_VAULT_TIMEOUT,
         _ => IPC_TIMEOUT,
     }
 }
@@ -66,6 +82,8 @@ pub async fn dispatch(
         Commands::Disable { name } => handle_set_enabled(paths, &name, false).await,
         Commands::Restart { name } => handle_restart(paths, &name).await,
         Commands::Import(args) => handle_import(paths, args, json_output).await,
+        Commands::Npm { action } => handle_npm(paths, action, json_output).await,
+        Commands::Hub { action } => handle_hub(paths, action, json_output).await,
 
         Commands::Secret { action } => match action {
             SecretCommands::Set(args) => handle_secret_set(paths, args).await,
@@ -100,6 +118,19 @@ pub async fn dispatch(
 
         Commands::Approve(args) => handle_approve(paths, args, json_output).await,
 
+        Commands::Asset { action } => {
+            crate::asset_commands::dispatch_asset_command(paths, action, None, json_output).await
+        }
+        Commands::Skill { action } => {
+            crate::asset_commands::dispatch_asset_command(
+                paths,
+                action,
+                Some(vaulty_core::config::AssetKind::Skill),
+                json_output,
+            )
+            .await
+        }
+
         Commands::Doctor => handle_doctor(paths, json_output).await,
     }
 }
@@ -108,7 +139,7 @@ pub async fn dispatch(
 // Config & IPC helpers
 // ---------------------------------------------------------------------------
 
-fn load_or_default_config(paths: &VaultyPaths) -> anyhow::Result<Config> {
+pub(crate) fn load_or_default_config(paths: &VaultyPaths) -> anyhow::Result<Config> {
     let cfg_path = paths.config_file();
     if cfg_path.exists() {
         Config::load_from(&cfg_path)
@@ -118,7 +149,7 @@ fn load_or_default_config(paths: &VaultyPaths) -> anyhow::Result<Config> {
     }
 }
 
-fn save_config_validated(paths: &VaultyPaths, cfg: &Config) -> anyhow::Result<()> {
+pub(crate) fn save_config_validated(paths: &VaultyPaths, cfg: &Config) -> anyhow::Result<()> {
     paths
         .ensure_dirs()
         .context("failed to create Vaulty dirs")?;
@@ -135,7 +166,7 @@ async fn send_ipc(paths: &VaultyPaths, req: &IpcRequest) -> anyhow::Result<IpcRe
         .with_context(|| format!("failed to reach Vaulty daemon at `{endpoint}`"))
 }
 
-async fn try_send_ipc(
+pub(crate) async fn try_send_ipc(
     paths: &VaultyPaths,
     req: &IpcRequest,
 ) -> anyhow::Result<Option<IpcResponse>> {
@@ -166,6 +197,35 @@ async fn notify_reload_if_running(paths: &VaultyPaths) {
     }
 }
 
+/// Reloads daemon config without printing anything to stdout/stderr (safe for TUI mode).
+pub(crate) async fn notify_reload_silent(paths: &VaultyPaths) -> Result<bool, String> {
+    let endpoint = paths.ipc_endpoint();
+    match tokio::time::timeout(
+        IPC_TIMEOUT,
+        IpcClient::request(&endpoint, &IpcRequest::ReloadConfig),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::Ok { .. })) => Ok(true),
+        Ok(Ok(IpcResponse::Error { code, message })) => Err(format!("{code}: {message}")),
+        Ok(Err(_)) | Err(_) => Ok(false),
+    }
+}
+
+/// Applies a pure configuration mutation, validates, writes atomically, and silently reloads daemon.
+pub(crate) async fn mutate_config_silent<F>(paths: &VaultyPaths, mutate: F) -> anyhow::Result<bool>
+where
+    F: FnOnce(&mut Config) -> anyhow::Result<()>,
+{
+    let mut cfg = load_or_default_config(paths)?;
+    mutate(&mut cfg)?;
+    save_config_validated(paths, &cfg)?;
+    match notify_reload_silent(paths).await {
+        Ok(reloaded) => Ok(reloaded),
+        Err(err) => bail!("config saved, but daemon reload failed: {err}"),
+    }
+}
+
 fn parse_kv_pair(raw: &str, label: &str) -> anyhow::Result<(String, String)> {
     let Some((key, value)) = raw.split_once('=') else {
         bail!("invalid {label} entry '{raw}': expected KEY=VALUE");
@@ -177,7 +237,7 @@ fn parse_kv_pair(raw: &str, label: &str) -> anyhow::Result<(String, String)> {
     Ok((key.to_string(), value.to_string()))
 }
 
-fn confirm_action(prompt: &str, yes: bool) -> anyhow::Result<bool> {
+pub(crate) fn confirm_action(prompt: &str, yes: bool) -> anyhow::Result<bool> {
     if yes {
         return Ok(true);
     }
@@ -258,7 +318,7 @@ fn open_vault_store(paths: &VaultyPaths) -> Arc<FileVaultStore> {
     ))
 }
 
-fn ensure_unlocked_vault_for_write(
+pub(crate) fn ensure_unlocked_vault_for_write(
     paths: &VaultyPaths,
     passphrase_from_stdin: bool,
 ) -> anyhow::Result<Arc<FileVaultStore>> {
@@ -289,7 +349,7 @@ fn ensure_unlocked_vault_for_write(
     Ok(store)
 }
 
-fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
+pub(crate) fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
@@ -299,6 +359,16 @@ fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 pub async fn handle_add(paths: &VaultyPaths, args: AddServerArgs) -> anyhow::Result<()> {
+    let msg = add_server_inner(paths, args, false).await?;
+    println!("{msg}");
+    Ok(())
+}
+
+pub(crate) async fn add_server_inner(
+    paths: &VaultyPaths,
+    args: AddServerArgs,
+    quiet: bool,
+) -> anyhow::Result<String> {
     if args.cwd.is_some() {
         bail!("--cwd is not yet supported in config.toml v1");
     }
@@ -330,7 +400,7 @@ pub async fn handle_add(paths: &VaultyPaths, args: AddServerArgs) -> anyhow::Res
         headers.insert(k, v);
     }
 
-    let server_cfg = ServerConfig {
+    let mut server_cfg = ServerConfig {
         enabled: !args.disabled,
         transport,
         command: args.command,
@@ -340,7 +410,36 @@ pub async fn handle_add(paths: &VaultyPaths, args: AddServerArgs) -> anyhow::Res
         headers,
         lifecycle: args.mode.into(),
         idle_timeout_secs: args.idle_timeout,
+        managed_npm: None,
     };
+
+    let mut installed_local: Option<(String, String)> = None;
+    if server_cfg.transport == TransportKind::Stdio && !args.npx {
+        if let Some(cmd) = server_cfg.command.as_deref() {
+            match parse_npx_invocation(cmd, &server_cfg.args) {
+                NpxDetection::NotNpx => {}
+                NpxDetection::Unsupported(reason) => {
+                    bail!(
+                        "{reason}. Pass --npx to keep running via npx without local installation."
+                    );
+                }
+                NpxDetection::Supported(spec) => {
+                    let runner = SystemNpmRunner;
+                    let installed =
+                        install_local_npm_mcp(paths, &args.name, &spec, &runner)
+                            .await
+                            .with_context(|| {
+                                "failed to install MCP package locally (pass --npx to keep running via npx)"
+                            })?;
+                    installed_local = Some((
+                        installed.managed_npm.package_name.clone(),
+                        installed.managed_npm.installed_version.clone(),
+                    ));
+                    apply_installed_npm(&mut server_cfg, installed);
+                }
+            }
+        }
+    }
 
     cfg.servers.insert(args.name.clone(), server_cfg);
 
@@ -350,13 +449,31 @@ pub async fn handle_add(paths: &VaultyPaths, args: AddServerArgs) -> anyhow::Res
             profile.servers.push(args.name.clone());
         }
     } else if args.profile.is_some() {
+        if installed_local.is_some() {
+            let _ = remove_local_npm_mcp(paths, &args.name);
+        }
         bail!("unknown profile '{target_profile}' (create it first with `vaulty profile create`)");
     }
 
-    save_config_validated(paths, &cfg)?;
-    notify_reload_if_running(paths).await;
-    println!("Added server '{}'.", args.name);
-    Ok(())
+    if let Err(err) = save_config_validated(paths, &cfg) {
+        if installed_local.is_some() {
+            let _ = remove_local_npm_mcp(paths, &args.name);
+        }
+        return Err(err);
+    }
+    if !quiet {
+        notify_reload_if_running(paths).await;
+    } else {
+        let _ = notify_reload_silent(paths).await;
+    }
+    if let Some((pkg, ver)) = installed_local {
+        Ok(format!(
+            "Added server '{}' (installed locally: {pkg}@{ver}).",
+            args.name
+        ))
+    } else {
+        Ok(format!("Added server '{}'.", args.name))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -367,6 +484,9 @@ struct ServerListEntry {
     lifecycle: LifecycleMode,
     target: String,
     profiles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_npm: Option<ManagedNpmConfig>,
+    is_npx: bool,
 }
 
 pub async fn handle_ls(paths: &VaultyPaths, json_output: bool) -> anyhow::Result<()> {
@@ -379,6 +499,12 @@ pub async fn handle_ls(paths: &VaultyPaths, json_output: bool) -> anyhow::Result
                 TransportKind::Stdio => srv.command.clone().unwrap_or_default(),
                 TransportKind::Http | TransportKind::Sse => srv.url.clone().unwrap_or_default(),
             };
+            let is_npx = srv.transport == TransportKind::Stdio
+                && srv.managed_npm.is_none()
+                && srv
+                    .command
+                    .as_deref()
+                    .is_some_and(crate::npm_installer::is_npx_command);
             let profiles = cfg
                 .profiles
                 .iter()
@@ -392,6 +518,8 @@ pub async fn handle_ls(paths: &VaultyPaths, json_output: bool) -> anyhow::Result
                 lifecycle: srv.lifecycle,
                 target,
                 profiles,
+                managed_npm: srv.managed_npm.clone(),
+                is_npx,
             }
         })
         .collect();
@@ -412,15 +540,32 @@ pub async fn handle_ls(paths: &VaultyPaths, json_output: bool) -> anyhow::Result
         } else {
             entry.profiles.join(",")
         };
+        let npm_tag = if let Some(ref npm) = entry.managed_npm {
+            format!("  [local npm {}@{}]", npm.package_name, npm.installed_version)
+        } else if entry.is_npx {
+            "  [npx]".to_string()
+        } else {
+            String::new()
+        };
         println!(
-            "{}  [{}]  {:?}/{:?}  {}  (profiles: {})",
-            entry.name, state, entry.transport, entry.lifecycle, entry.target, profiles
+            "{}  [{}]  {:?}/{:?}{}  {}  (profiles: {})",
+            entry.name, state, entry.transport, entry.lifecycle, npm_tag, entry.target, profiles
         );
     }
     Ok(())
 }
 
 pub async fn handle_edit(paths: &VaultyPaths, args: EditServerArgs) -> anyhow::Result<()> {
+    let msg = edit_server_inner(paths, args, false).await?;
+    println!("{msg}");
+    Ok(())
+}
+
+pub(crate) async fn edit_server_inner(
+    paths: &VaultyPaths,
+    args: EditServerArgs,
+    quiet: bool,
+) -> anyhow::Result<String> {
     if args.cwd.is_some() {
         bail!("--cwd is not yet supported in config.toml v1");
     }
@@ -430,17 +575,18 @@ pub async fn handle_edit(paths: &VaultyPaths, args: EditServerArgs) -> anyhow::R
         bail!("unknown server '{}'", args.name);
     };
 
+    let was_managed_npm = srv.managed_npm.is_some();
+    let mut should_remove_local_dir = false;
+    let mut installed_local: Option<(String, String)> = None;
+    let mut installed_fresh = false;
+    let new_command = args.command.clone();
+    let new_args_provided = !args.args.is_empty();
+
     if let Some(t) = args.transport {
         srv.transport = t.into();
     }
-    if let Some(cmd) = args.command {
-        srv.command = Some(cmd);
-    }
     if let Some(url) = args.url {
         srv.url = Some(url);
-    }
-    if !args.args.is_empty() {
-        srv.args = args.args;
     }
     for raw in &args.env {
         let (k, v) = parse_kv_pair(raw, "env")?;
@@ -457,10 +603,183 @@ pub async fn handle_edit(paths: &VaultyPaths, args: EditServerArgs) -> anyhow::R
         srv.idle_timeout_secs = idle;
     }
 
+    if srv.transport != TransportKind::Stdio {
+        if let Some(cmd) = new_command {
+            srv.command = Some(cmd);
+        }
+        if new_args_provided {
+            srv.args = args.args;
+        }
+        if was_managed_npm {
+            srv.managed_npm = None;
+            should_remove_local_dir = true;
+        }
+    } else if args.npx {
+        if let Some(cmd) = new_command {
+            srv.command = Some(cmd);
+            if new_args_provided {
+                srv.args = args.args;
+            } else if was_managed_npm {
+                srv.args.clear();
+            }
+        } else if let Some(mut npm) = srv.managed_npm.take() {
+            if new_args_provided {
+                npm.server_args = args.args;
+            }
+            let (npx_cmd, npx_args) = revert_managed_npm_to_npx(&npm);
+            srv.command = Some(npx_cmd);
+            srv.args = npx_args;
+        } else if new_args_provided {
+            srv.args = args.args;
+        }
+        if was_managed_npm {
+            srv.managed_npm = None;
+            should_remove_local_dir = true;
+        }
+    } else if let Some(cmd) = new_command {
+        let effective_args: Vec<String> = if new_args_provided {
+            args.args
+        } else if was_managed_npm {
+            Vec::new()
+        } else {
+            srv.args.clone()
+        };
+        match parse_npx_invocation(&cmd, &effective_args) {
+            NpxDetection::Supported(spec) => {
+                let runner = SystemNpmRunner;
+                let installed = install_local_npm_mcp(paths, &args.name, &spec, &runner)
+                    .await
+                    .with_context(|| {
+                        "failed to install MCP package locally (pass --npx to keep running via npx)"
+                    })?;
+                installed_local = Some((
+                    installed.managed_npm.package_name.clone(),
+                    installed.managed_npm.installed_version.clone(),
+                ));
+                installed_fresh = !was_managed_npm;
+                apply_installed_npm(srv, installed);
+            }
+            NpxDetection::Unsupported(reason) => {
+                bail!("{reason}. Pass --npx to keep running via npx without local installation.");
+            }
+            NpxDetection::NotNpx => {
+                srv.command = Some(cmd);
+                srv.args = effective_args;
+                if was_managed_npm {
+                    srv.managed_npm = None;
+                    should_remove_local_dir = true;
+                }
+            }
+        }
+    } else if new_args_provided {
+        if let Some(ref mut npm) = srv.managed_npm {
+            npm.server_args = args.args;
+            let (local_cmd, local_args) = build_local_command_and_args(npm);
+            srv.command = Some(local_cmd);
+            srv.args = local_args;
+        } else if let Some(cmd) = srv.command.clone() {
+            match parse_npx_invocation(&cmd, &args.args) {
+                NpxDetection::Supported(spec) => {
+                    let runner = SystemNpmRunner;
+                    let installed = install_local_npm_mcp(paths, &args.name, &spec, &runner)
+                        .await
+                        .with_context(|| {
+                            "failed to install MCP package locally (pass --npx to keep running via npx)"
+                        })?;
+                    installed_local = Some((
+                        installed.managed_npm.package_name.clone(),
+                        installed.managed_npm.installed_version.clone(),
+                    ));
+                    installed_fresh = true;
+                    apply_installed_npm(srv, installed);
+                }
+                NpxDetection::Unsupported(reason) => {
+                    bail!(
+                        "{reason}. Pass --npx to keep running via npx without local installation."
+                    );
+                }
+                NpxDetection::NotNpx => {
+                    srv.args = args.args;
+                }
+            }
+        } else {
+            srv.args = args.args;
+        }
+    }
+
+    if let Err(err) = save_config_validated(paths, &cfg) {
+        if installed_fresh {
+            let _ = remove_local_npm_mcp(paths, &args.name);
+        }
+        return Err(err);
+    }
+
+    let mut warn_suffix = String::new();
+    if should_remove_local_dir {
+        if let Err(err) = remove_local_npm_mcp(paths, &args.name) {
+            if !quiet {
+                eprintln!(
+                    "Warning: failed to remove local npm package directory for '{}': {err}",
+                    args.name
+                );
+            } else {
+                warn_suffix = format!(" (cleanup warning: {err})");
+            }
+        }
+    }
+
+    if !quiet {
+        notify_reload_if_running(paths).await;
+    } else {
+        let _ = notify_reload_silent(paths).await;
+    }
+    if let Some((pkg, ver)) = installed_local {
+        Ok(format!(
+            "Updated server '{}' (installed locally: {pkg}@{ver}).{warn_suffix}",
+            args.name
+        ))
+    } else {
+        Ok(format!("Updated server '{}'.{warn_suffix}", args.name))
+    }
+}
+
+pub(crate) async fn rm_server_silent(paths: &VaultyPaths, name: &str) -> anyhow::Result<String> {
+    let mut cfg = load_or_default_config(paths)?;
+    if !cfg.servers.contains_key(name) {
+        bail!("unknown server '{name}'");
+    }
+    cfg.servers.remove(name);
+    for profile in cfg.profiles.values_mut() {
+        profile.servers.retain(|s| s != name);
+        profile.tools.remove(name);
+    }
     save_config_validated(paths, &cfg)?;
-    notify_reload_if_running(paths).await;
-    println!("Updated server '{}'.", args.name);
-    Ok(())
+    let _ = remove_local_npm_mcp(paths, name);
+    let _ = notify_reload_silent(paths).await;
+    Ok(format!("Removed server '{name}'."))
+}
+
+pub(crate) async fn toggle_server_silent(
+    paths: &VaultyPaths,
+    name: &str,
+    enabled: bool,
+) -> anyhow::Result<String> {
+    let mut cfg = load_or_default_config(paths)?;
+    let Some(srv) = cfg.servers.get_mut(name) else {
+        bail!("unknown server '{name}'");
+    };
+    srv.enabled = enabled;
+    save_config_validated(paths, &cfg)?;
+    let _ = try_send_ipc(
+        paths,
+        &IpcRequest::ToggleServer {
+            name: name.to_string(),
+            enabled,
+        },
+    )
+    .await;
+    let verb = if enabled { "Enabled" } else { "Disabled" };
+    Ok(format!("{verb} server '{name}'."))
 }
 
 pub async fn handle_rm(paths: &VaultyPaths, name: &str, yes: bool) -> anyhow::Result<()> {
@@ -481,6 +800,9 @@ pub async fn handle_rm(paths: &VaultyPaths, name: &str, yes: bool) -> anyhow::Re
     }
 
     save_config_validated(paths, &cfg)?;
+    if let Err(err) = remove_local_npm_mcp(paths, name) {
+        eprintln!("Warning: failed to remove local npm package directory for '{name}': {err}");
+    }
     notify_reload_if_running(paths).await;
     println!("Removed server '{name}'.");
     Ok(())
@@ -548,7 +870,82 @@ struct ImportJsonOutput {
     imported_servers: Vec<String>,
     skipped_duplicates: Vec<String>,
     migrated_secret_keys: Vec<String>,
+    local_npm_candidates: Vec<String>,
+    installed_local_servers: Vec<String>,
+    warnings: Vec<String>,
     errors: Vec<(String, String)>,
+}
+
+async fn install_imported_npx_servers(
+    paths: &VaultyPaths,
+    cfg: &mut Config,
+    imported_servers: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let runner = SystemNpmRunner;
+    let mut installed_local = Vec::new();
+    let mut warnings = Vec::new();
+
+    for name in imported_servers {
+        let Some(srv) = cfg.servers.get_mut(name) else {
+            continue;
+        };
+        if srv.transport != TransportKind::Stdio || srv.managed_npm.is_some() {
+            continue;
+        }
+        let Some(cmd) = srv.command.as_deref() else {
+            continue;
+        };
+        match parse_npx_invocation(cmd, &srv.args) {
+            NpxDetection::NotNpx => {}
+            NpxDetection::Unsupported(reason) => {
+                warnings.push(format!(
+                    "server '{name}': kept npx ({reason})"
+                ));
+            }
+            NpxDetection::Supported(spec) => {
+                match install_local_npm_mcp(paths, name, &spec, &runner).await {
+                    Ok(installed) => {
+                        apply_installed_npm(srv, installed);
+                        installed_local.push(name.clone());
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "server '{name}': local npm install failed, kept npx ({err})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    (installed_local, warnings)
+}
+
+fn collect_import_npx_candidates(
+    cfg: &Config,
+    imported_servers: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut candidates = Vec::new();
+    let mut warnings = Vec::new();
+    for name in imported_servers {
+        let Some(srv) = cfg.servers.get(name) else {
+            continue;
+        };
+        if srv.transport != TransportKind::Stdio || srv.managed_npm.is_some() {
+            continue;
+        }
+        let Some(cmd) = srv.command.as_deref() else {
+            continue;
+        };
+        match parse_npx_invocation(cmd, &srv.args) {
+            NpxDetection::NotNpx => {}
+            NpxDetection::Supported(_) => candidates.push(name.clone()),
+            NpxDetection::Unsupported(reason) => {
+                warnings.push(format!("server '{name}': would keep npx ({reason})"));
+            }
+        }
+    }
+    (candidates, warnings)
 }
 
 struct StagingSecretStore {
@@ -628,6 +1025,14 @@ impl SecretStore for StagingSecretStore {
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         Err(VaultError::Locked)
     }
+
+    fn get_asset_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        Err(VaultError::Locked)
+    }
+
+    fn get_or_create_asset_master_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        Err(VaultError::Locked)
+    }
 }
 
 async fn rollback_daemon_infra_secrets(paths: &VaultyPaths, keys: Vec<String>) {
@@ -671,6 +1076,9 @@ async fn handle_import(
                 imported_servers: Vec::new(),
                 skipped_duplicates: Vec::new(),
                 migrated_secret_keys: Vec::new(),
+                local_npm_candidates: Vec::new(),
+                installed_local_servers: Vec::new(),
+                warnings: Vec::new(),
                 errors: Vec::new(),
             });
         }
@@ -683,23 +1091,40 @@ async fn handle_import(
     if args.dry_run {
         let mem_store = InMemorySecretStore::unlocked();
         let summary = import_from_clients(&targets, &mut cfg, &mem_store)?;
+        let (local_npm_candidates, warnings) = if args.npx {
+            (Vec::new(), Vec::new())
+        } else {
+            collect_import_npx_candidates(&cfg, &summary.imported_servers)
+        };
         if json_output {
             return print_json(&ImportJsonOutput {
                 dry_run: true,
                 imported_servers: summary.imported_servers,
                 skipped_duplicates: summary.skipped_duplicates,
                 migrated_secret_keys: summary.migrated_secret_keys,
+                local_npm_candidates,
+                installed_local_servers: Vec::new(),
+                warnings,
                 errors: summary.errors,
             });
         }
         println!(
-            "Dry run: {} server(s) to import, {} duplicate(s) skipped, {} secret key(s) to migrate.",
+            "Dry run: {} server(s) to import, {} duplicate(s) skipped, {} secret key(s) to migrate, {} eligible for local npm install.",
             summary.imported_servers.len(),
             summary.skipped_duplicates.len(),
-            summary.migrated_secret_keys.len()
+            summary.migrated_secret_keys.len(),
+            local_npm_candidates.len()
         );
         for s in &summary.imported_servers {
-            println!("  + {s}");
+            let suffix = if local_npm_candidates.contains(s) {
+                " [local npm]"
+            } else {
+                ""
+            };
+            println!("  + {s}{suffix}");
+        }
+        for w in &warnings {
+            eprintln!("  ! {w}");
         }
         for (cid, err) in &summary.errors {
             eprintln!("  ! [{cid}] {err}");
@@ -718,61 +1143,86 @@ async fn handle_import(
         return Ok(());
     }
 
-    let summary = match try_send_ipc(paths, &IpcRequest::ListSecrets).await? {
-        Some(IpcResponse::Ok { data }) => {
-            let list: SecretsListResponse = serde_json::from_value(data)?;
-            if !list.vault_unlocked {
-                bail!(
-                    "vault_locked: vault is locked; run `vaulty unlock` before importing secrets"
-                );
-            }
-            let staging = StagingSecretStore::with_existing_infra_keys(list.infra_keys);
-            let summary = import_from_clients(&targets, &mut cfg, &staging)?;
-            let pending = staging.take_pending();
-            let mut pushed_keys = Vec::with_capacity(pending.len());
-            for (key, secret) in pending {
-                match send_ipc(
-                    paths,
-                    &IpcRequest::SetSecret {
-                        namespace: "infra".to_string(),
-                        key: key.clone(),
-                        value: RedactedString::new(secret.as_str()),
-                    },
-                )
-                .await
-                {
-                    Ok(IpcResponse::Ok { .. }) => pushed_keys.push(key),
-                    Ok(IpcResponse::Error { code, message }) => {
-                        rollback_daemon_infra_secrets(paths, pushed_keys).await;
-                        bail!("{code}: {message}");
+    let (summary, installed_local_servers, warnings) =
+        match try_send_ipc(paths, &IpcRequest::ListSecrets).await? {
+            Some(IpcResponse::Ok { data }) => {
+                let list: SecretsListResponse = serde_json::from_value(data)?;
+                if !list.vault_unlocked {
+                    bail!(
+                        "vault_locked: vault is locked; run `vaulty unlock` before importing secrets"
+                    );
+                }
+                let staging = StagingSecretStore::with_existing_infra_keys(list.infra_keys);
+                let summary = import_from_clients(&targets, &mut cfg, &staging)?;
+                let (installed_local, warnings) = if args.npx {
+                    (Vec::new(), Vec::new())
+                } else {
+                    install_imported_npx_servers(paths, &mut cfg, &summary.imported_servers).await
+                };
+                let pending = staging.take_pending();
+                let mut pushed_keys = Vec::with_capacity(pending.len());
+                for (key, secret) in pending {
+                    match send_ipc(
+                        paths,
+                        &IpcRequest::SetSecret {
+                            namespace: "infra".to_string(),
+                            key: key.clone(),
+                            value: RedactedString::new(secret.as_str()),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(IpcResponse::Ok { .. }) => pushed_keys.push(key),
+                        Ok(IpcResponse::Error { code, message }) => {
+                            for name in &installed_local {
+                                let _ = remove_local_npm_mcp(paths, name);
+                            }
+                            rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                            bail!("{code}: {message}");
+                        }
+                        Err(err) => {
+                            for name in &installed_local {
+                                let _ = remove_local_npm_mcp(paths, name);
+                            }
+                            rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                            return Err(err);
+                        }
                     }
-                    Err(err) => {
+                }
+                if !summary.imported_servers.is_empty() {
+                    if let Err(err) = save_config_validated(paths, &cfg) {
+                        for name in &installed_local {
+                            let _ = remove_local_npm_mcp(paths, name);
+                        }
                         rollback_daemon_infra_secrets(paths, pushed_keys).await;
                         return Err(err);
                     }
+                    notify_reload_if_running(paths).await;
                 }
+                (summary, installed_local, warnings)
             }
-            if !summary.imported_servers.is_empty() {
-                if let Err(err) = save_config_validated(paths, &cfg) {
-                    rollback_daemon_infra_secrets(paths, pushed_keys).await;
-                    return Err(err);
+            Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+            None => {
+                let store = ensure_unlocked_vault_for_write(paths, false)?;
+                let summary = import_from_clients(&targets, &mut cfg, store.as_ref())?;
+                store.lock();
+                let (installed_local, warnings) = if args.npx {
+                    (Vec::new(), Vec::new())
+                } else {
+                    install_imported_npx_servers(paths, &mut cfg, &summary.imported_servers).await
+                };
+                if !summary.imported_servers.is_empty() {
+                    if let Err(err) = save_config_validated(paths, &cfg) {
+                        for name in &installed_local {
+                            let _ = remove_local_npm_mcp(paths, name);
+                        }
+                        return Err(err);
+                    }
+                    notify_reload_if_running(paths).await;
                 }
-                notify_reload_if_running(paths).await;
+                (summary, installed_local, warnings)
             }
-            summary
-        }
-        Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
-        None => {
-            let store = ensure_unlocked_vault_for_write(paths, false)?;
-            let summary = import_from_clients(&targets, &mut cfg, store.as_ref())?;
-            store.lock();
-            if !summary.imported_servers.is_empty() {
-                save_config_validated(paths, &cfg)?;
-                notify_reload_if_running(paths).await;
-            }
-            summary
-        }
-    };
+        };
 
     if json_output {
         return print_json(&ImportJsonOutput {
@@ -780,20 +1230,891 @@ async fn handle_import(
             imported_servers: summary.imported_servers,
             skipped_duplicates: summary.skipped_duplicates,
             migrated_secret_keys: summary.migrated_secret_keys,
+            local_npm_candidates: Vec::new(),
+            installed_local_servers,
+            warnings,
             errors: summary.errors,
         });
     }
 
     println!(
-        "Imported {} server(s), skipped {} duplicate(s), migrated {} secret key(s).",
+        "Imported {} server(s) ({} installed locally), skipped {} duplicate(s), migrated {} secret key(s).",
         summary.imported_servers.len(),
+        installed_local_servers.len(),
         summary.skipped_duplicates.len(),
         summary.migrated_secret_keys.len()
     );
+    for w in &warnings {
+        eprintln!("  ! {w}");
+    }
     for (cid, err) in &summary.errors {
         eprintln!("  ! [{cid}] {err}");
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Managed local npm packages: migrate, update
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct NpmMigrateCandidate {
+    pub name: String,
+    pub package: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_bin: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NpmMigrateResult {
+    pub name: String,
+    pub package: String,
+    pub installed_version: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NpmMigrateReport {
+    pub dry_run: bool,
+    pub candidates: Vec<NpmMigrateCandidate>,
+    pub migrated: Vec<NpmMigrateResult>,
+    pub skipped: Vec<String>,
+    pub failures: Vec<(String, String)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NpmUpdateResult {
+    pub name: String,
+    pub package: String,
+    pub old_version: String,
+    pub new_version: String,
+    pub updated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NpmUpdateReport {
+    pub results: Vec<NpmUpdateResult>,
+    pub failures: Vec<(String, String)>,
+}
+
+async fn handle_npm(
+    paths: &VaultyPaths,
+    action: NpmCommands,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    match action {
+        NpmCommands::Migrate { name, dry_run } => {
+            handle_npm_migrate(paths, name.as_deref(), dry_run, json_output).await
+        }
+        NpmCommands::Update { name } => {
+            handle_npm_update(paths, name.as_deref(), json_output).await
+        }
+    }
+}
+
+async fn handle_npm_migrate(
+    paths: &VaultyPaths,
+    target: Option<&str>,
+    dry_run: bool,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let mut cfg = load_or_default_config(paths)?;
+    let names: Vec<String> = match target {
+        Some(name) => {
+            let Some(srv) = cfg.servers.get(name) else {
+                bail!("unknown server '{name}'");
+            };
+            if srv.managed_npm.is_some() {
+                if json_output {
+                    return print_json(&NpmMigrateReport {
+                        dry_run,
+                        candidates: Vec::new(),
+                        migrated: Vec::new(),
+                        skipped: vec![name.to_string()],
+                        failures: Vec::new(),
+                    });
+                }
+                println!("Server '{name}' is already installed locally.");
+                return Ok(());
+            }
+            if srv.transport != TransportKind::Stdio
+                || !srv
+                    .command
+                    .as_deref()
+                    .is_some_and(crate::npm_installer::is_npx_command)
+            {
+                bail!("server '{name}' is not an npx stdio server");
+            }
+            vec![name.to_string()]
+        }
+        None => cfg
+            .servers
+            .iter()
+            .filter(|(_, srv)| {
+                srv.transport == TransportKind::Stdio
+                    && srv.managed_npm.is_none()
+                    && srv
+                        .command
+                        .as_deref()
+                        .is_some_and(crate::npm_installer::is_npx_command)
+            })
+            .map(|(n, _)| n.clone())
+            .collect(),
+    };
+
+    let mut report = NpmMigrateReport {
+        dry_run,
+        candidates: Vec::new(),
+        migrated: Vec::new(),
+        skipped: Vec::new(),
+        failures: Vec::new(),
+    };
+
+    let mut eligible: Vec<(String, ParsedNpxSpec)> = Vec::new();
+    for name in names {
+        let Some(srv) = cfg.servers.get(&name) else {
+            continue;
+        };
+        let cmd = srv.command.as_deref().unwrap_or("");
+        match parse_npx_invocation(cmd, &srv.args) {
+            NpxDetection::NotNpx => report.skipped.push(name),
+            NpxDetection::Unsupported(reason) => report.failures.push((name, reason)),
+            NpxDetection::Supported(spec) => {
+                report.candidates.push(NpmMigrateCandidate {
+                    name: name.clone(),
+                    package: spec.package_spec.clone(),
+                    explicit_bin: spec.explicit_bin.clone(),
+                });
+                eligible.push((name, spec));
+            }
+        }
+    }
+
+    if !dry_run {
+        let runner = SystemNpmRunner;
+        for (name, spec) in eligible {
+            match install_local_npm_mcp(paths, &name, &spec, &runner).await {
+                Ok(installed) => {
+                    let version = installed.managed_npm.installed_version.clone();
+                    let package = installed.managed_npm.package_name.clone();
+                    if let Some(srv) = cfg.servers.get_mut(&name) {
+                        apply_installed_npm(srv, installed);
+                    }
+                    report.migrated.push(NpmMigrateResult {
+                        name,
+                        package,
+                        installed_version: version,
+                    });
+                }
+                Err(err) => {
+                    report.failures.push((name, err.to_string()));
+                }
+            }
+        }
+
+        if !report.migrated.is_empty() {
+            save_config_validated(paths, &cfg)?;
+            notify_reload_if_running(paths).await;
+        }
+    }
+
+    if json_output {
+        print_json(&report)?;
+    } else if dry_run {
+        if report.candidates.is_empty() && report.failures.is_empty() {
+            println!("No npx servers eligible for migration.");
+        } else {
+            println!(
+                "Dry run: {} npx server(s) eligible for local migration:",
+                report.candidates.len()
+            );
+            for c in &report.candidates {
+                println!("  + {} ({})", c.name, c.package);
+            }
+            for (n, err) in &report.failures {
+                eprintln!("  ! {n}: {err}");
+            }
+        }
+    } else {
+        println!(
+            "Migrated {} server(s), {} failed.",
+            report.migrated.len(),
+            report.failures.len()
+        );
+        for m in &report.migrated {
+            println!("  + {} ({}@{})", m.name, m.package, m.installed_version);
+        }
+        for (n, err) in &report.failures {
+            eprintln!("  ! {n}: {err}");
+        }
+    }
+
+    if !report.failures.is_empty() && !dry_run {
+        bail!("{} server migration(s) failed", report.failures.len());
+    }
+    Ok(())
+}
+
+async fn handle_npm_update(
+    paths: &VaultyPaths,
+    target: Option<&str>,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let mut cfg = load_or_default_config(paths)?;
+    let targets: Vec<(String, ManagedNpmConfig)> = match target {
+        Some(name) => {
+            let Some(srv) = cfg.servers.get(name) else {
+                bail!("unknown server '{name}'");
+            };
+            let Some(ref npm) = srv.managed_npm else {
+                bail!("server '{name}' is not a managed local npm server");
+            };
+            vec![(name.to_string(), npm.clone())]
+        }
+        None => cfg
+            .servers
+            .iter()
+            .filter_map(|(n, srv)| srv.managed_npm.clone().map(|npm| (n.clone(), npm)))
+            .collect(),
+    };
+
+    let mut report = NpmUpdateReport {
+        results: Vec::new(),
+        failures: Vec::new(),
+    };
+
+    if targets.is_empty() {
+        if json_output {
+            return print_json(&report);
+        }
+        println!("No managed local npm servers configured.");
+        return Ok(());
+    }
+
+    let runner = SystemNpmRunner;
+    let mut any_changed = false;
+    for (name, old_npm) in targets {
+        let spec = ParsedNpxSpec {
+            package_spec: old_npm.package.clone(),
+            explicit_bin: old_npm.explicit_bin.clone(),
+            server_args: old_npm.server_args.clone(),
+        };
+        match install_local_npm_mcp(paths, &name, &spec, &runner).await {
+            Ok(installed) => {
+                let new_version = installed.managed_npm.installed_version.clone();
+                let package = installed.managed_npm.package_name.clone();
+                let updated = new_version != old_npm.installed_version
+                    || installed.managed_npm.bin_path != old_npm.bin_path;
+                if let Some(srv) = cfg.servers.get_mut(&name) {
+                    apply_installed_npm(srv, installed);
+                }
+                any_changed = true;
+                report.results.push(NpmUpdateResult {
+                    name,
+                    package,
+                    old_version: old_npm.installed_version,
+                    new_version,
+                    updated,
+                });
+            }
+            Err(err) => {
+                report.failures.push((name, err.to_string()));
+            }
+        }
+    }
+
+    if any_changed {
+        save_config_validated(paths, &cfg)?;
+        notify_reload_if_running(paths).await;
+    }
+
+    if json_output {
+        print_json(&report)?;
+    } else {
+        for r in &report.results {
+            if r.updated {
+                println!(
+                    "  ~ {} ({}): {} -> {}",
+                    r.name, r.package, r.old_version, r.new_version
+                );
+            } else {
+                println!("  = {} ({}): up to date ({})", r.name, r.package, r.new_version);
+            }
+        }
+        for (n, err) in &report.failures {
+            eprintln!("  ! {n}: {err}");
+        }
+    }
+
+    if !report.failures.is_empty() {
+        bail!("{} package update(s) failed", report.failures.len());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Hub / Discover ("Top Trends") — CLI & shared 1-click installer
+// ---------------------------------------------------------------------------
+
+/// Options for installing a [`HubEntry`] via CLI or TUI.
+#[derive(Default)]
+pub(crate) struct HubInstallOptions {
+    pub name: Option<String>,
+    pub profile: Option<String>,
+    pub npx: bool,
+    pub disabled: bool,
+    pub env_values: BTreeMap<String, String>,
+    pub secret_env_values: BTreeMap<String, Zeroizing<String>>,
+    pub header_values: BTreeMap<String, String>,
+    pub secret_header_values: BTreeMap<String, Zeroizing<String>>,
+}
+
+#[derive(Debug, Serialize)]
+struct HubListOutputItem<'a> {
+    #[serde(flatten)]
+    entry: &'a HubEntry,
+    installed: bool,
+}
+
+async fn handle_hub(
+    paths: &VaultyPaths,
+    action: HubCommands,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let cfg = load_or_default_config(paths)?;
+    match action {
+        HubCommands::List {
+            category,
+            featured,
+            source,
+        } => {
+            let cat_filter = match category {
+                Some(ref raw) => Some(
+                    HubCategory::parse(raw)
+                        .ok_or_else(|| anyhow::anyhow!("unknown category '{raw}'"))?,
+                ),
+                None => None,
+            };
+            let entries = load_local_catalog(paths);
+            let filtered: Vec<&HubEntry> = filter_catalog(&entries, "", cat_filter, featured)
+                .into_iter()
+                .filter(|e| match source {
+                    HubSourceArg::All => true,
+                    HubSourceArg::Curated => matches!(e.source, HubSource::Curated | HubSource::Both),
+                    HubSourceArg::Registry => {
+                        matches!(e.source, HubSource::Registry | HubSource::Both)
+                    }
+                })
+                .collect();
+
+            if json_output {
+                let out: Vec<HubListOutputItem<'_>> = filtered
+                    .into_iter()
+                    .map(|entry| HubListOutputItem {
+                        installed: cfg.servers.contains_key(&entry.id),
+                        entry,
+                    })
+                    .collect();
+                return print_json(&out);
+            }
+
+            if filtered.is_empty() {
+                println!("No Hub entries match your filters.");
+                return Ok(());
+            }
+            for e in filtered {
+                let star = if e.featured { "★" } else { " " };
+                let inst = if cfg.servers.contains_key(&e.id) {
+                    " [installed]"
+                } else {
+                    ""
+                };
+                let secrets_tag = if e.has_required_inputs() {
+                    " [keys]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{star} {:<20} {:<12} {:<4}{inst}{secrets_tag}  {}",
+                    e.id,
+                    e.category.label(),
+                    e.install.mode_label(),
+                    e.name
+                );
+            }
+            Ok(())
+        }
+        HubCommands::Search { query, live } => {
+            let mut entries = load_local_catalog(paths);
+            if live {
+                match fetch_registry_entries(Some(&query)).await {
+                    Ok(remote) => {
+                        entries = merge_catalogs(entries, remote);
+                    }
+                    Err(err) => {
+                        if !json_output {
+                            eprintln!("Warning: live registry search failed ({err}); showing local catalog.");
+                        }
+                    }
+                }
+            }
+            let filtered = filter_catalog(&entries, &query, None, false);
+            if json_output {
+                let out: Vec<HubListOutputItem<'_>> = filtered
+                    .into_iter()
+                    .map(|entry| HubListOutputItem {
+                        installed: cfg.servers.contains_key(&entry.id),
+                        entry,
+                    })
+                    .collect();
+                return print_json(&out);
+            }
+            if filtered.is_empty() {
+                println!("No Hub entries found for '{query}'.");
+                return Ok(());
+            }
+            for e in filtered {
+                let inst = if cfg.servers.contains_key(&e.id) {
+                    " [installed]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {:<20} {:<12} {:<4}{inst}  {} — {}",
+                    e.id,
+                    e.category.label(),
+                    e.install.mode_label(),
+                    e.name,
+                    e.description
+                );
+            }
+            Ok(())
+        }
+        HubCommands::Show { id } => {
+            let entries = load_local_catalog(paths);
+            let Some(entry) = entries.iter().find(|e| e.id == id) else {
+                bail!("unknown hub entry '{id}' (run `vaulty hub list` or `vaulty hub refresh`)");
+            };
+            if json_output {
+                return print_json(entry);
+            }
+            println!("{} ({})", entry.name, entry.id);
+            println!(
+                "Category: {} | Source: {} | Mode: {}",
+                entry.category.label(),
+                entry.source.label(),
+                entry.install.mode_label()
+            );
+            if let Some(ref ver) = entry.version {
+                println!("Version:  {ver}");
+            }
+            if !entry.publisher.is_empty() {
+                println!("Author:   {}", entry.publisher);
+            }
+            println!("Desc:     {}", entry.description);
+            if let Some(ref hp) = entry.homepage {
+                println!("Homepage: {hp}");
+            }
+            if !entry.env_vars.is_empty() {
+                println!("Env vars:");
+                for v in &entry.env_vars {
+                    let req = if v.required { "required" } else { "optional" };
+                    let sec = if v.is_secret { ", secret" } else { "" };
+                    println!("  - {} ({req}{sec}): {}", v.name, v.description);
+                }
+            }
+            if !entry.headers.is_empty() {
+                println!("Headers:");
+                for h in &entry.headers {
+                    let req = if h.required { "required" } else { "optional" };
+                    let sec = if h.is_secret { ", secret" } else { "" };
+                    println!("  - {} ({req}{sec}): {}", h.name, h.description);
+                }
+            }
+            Ok(())
+        }
+        HubCommands::Refresh => {
+            let cache = refresh_hub_cache(paths).await?;
+            let merged = merge_catalogs(load_curated_catalog(), cache.entries.clone());
+            if json_output {
+                return print_json(&serde_json::json!({
+                    "fetched_at_unix": cache.fetched_at_unix,
+                    "registry_entries": cache.entries.len(),
+                    "total_merged": merged.len(),
+                }));
+            }
+            println!(
+                "Refreshed Hub cache: {} registry entries ({} total with curated Top Trends).",
+                cache.entries.len(),
+                merged.len()
+            );
+            Ok(())
+        }
+        HubCommands::Install(args) => handle_hub_install_cli(paths, args).await,
+    }
+}
+
+async fn handle_hub_install_cli(paths: &VaultyPaths, args: HubInstallArgs) -> anyhow::Result<()> {
+    let entries = load_local_catalog(paths);
+    let Some(entry) = entries.into_iter().find(|e| e.id == args.id) else {
+        bail!("unknown hub entry '{}' (run `vaulty hub list` or `vaulty hub refresh`)", args.id);
+    };
+
+    let mut env_values = BTreeMap::new();
+    for raw in &args.env {
+        let (k, v) = parse_kv_pair(raw, "env")?;
+        if entry
+            .env_vars
+            .iter()
+            .any(|spec| spec.name == k && spec.is_secret)
+        {
+            bail!(
+                "refusing secret env var '{k}' as a CLI argument; omit --env {k}=... to enter it via masked prompt"
+            );
+        }
+        env_values.insert(k, v);
+    }
+    let mut header_values = BTreeMap::new();
+    for raw in &args.header {
+        let (k, v) = parse_kv_pair(raw, "header")?;
+        if entry
+            .headers
+            .iter()
+            .any(|spec| spec.name == k && spec.is_secret)
+        {
+            bail!(
+                "refusing secret header '{k}' as a CLI argument; omit --header {k}=... to enter it via masked prompt"
+            );
+        }
+        header_values.insert(k, v);
+    }
+
+    let mut secret_env_values = BTreeMap::new();
+    for var in &entry.env_vars {
+        if var.is_secret {
+            if var.required || io::stdin().is_terminal() {
+                if !io::stdin().is_terminal() && var.required {
+                    bail!(
+                        "missing required secret '{}' for '{}' (run in a TTY or install via the TUI)",
+                        var.name,
+                        entry.id
+                    );
+                }
+                let label = if var.required {
+                    format!("Secret {} ({}): ", var.name, var.description)
+                } else {
+                    format!("Optional secret {} (Enter to skip): ", var.name)
+                };
+                let raw = Zeroizing::new(
+                    rpassword::prompt_password(&label)
+                        .with_context(|| format!("failed to read '{}'", var.name))?,
+                );
+                if !raw.is_empty() {
+                    secret_env_values.insert(var.name.clone(), raw);
+                } else if var.required {
+                    bail!("required secret '{}' cannot be empty", var.name);
+                }
+            }
+        } else if !env_values.contains_key(&var.name) {
+            if let Some(ref def) = var.default_value {
+                env_values.insert(var.name.clone(), def.clone());
+            } else if var.required && io::stdin().is_terminal() {
+                print!("Value for {} ({}): ", var.name, var.description);
+                io::stdout().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                let trimmed = line.trim().to_string();
+                if trimmed.is_empty() {
+                    bail!("required env var '{}' cannot be empty", var.name);
+                }
+                env_values.insert(var.name.clone(), trimmed);
+            }
+        }
+    }
+
+    let mut secret_header_values = BTreeMap::new();
+    for hdr in &entry.headers {
+        if hdr.is_secret && (hdr.required || io::stdin().is_terminal()) {
+            if !io::stdin().is_terminal() && hdr.required {
+                bail!("missing required secret header '{}' for '{}'", hdr.name, entry.id);
+            }
+            let label = if hdr.required {
+                format!("Secret header {}: ", hdr.name)
+            } else {
+                format!("Optional secret header {} (Enter to skip): ", hdr.name)
+            };
+            let raw = Zeroizing::new(
+                rpassword::prompt_password(&label)
+                    .with_context(|| format!("failed to read header '{}'", hdr.name))?,
+            );
+            if !raw.is_empty() {
+                secret_header_values.insert(hdr.name.clone(), raw);
+            } else if hdr.required {
+                bail!("required header '{}' cannot be empty", hdr.name);
+            }
+        }
+    }
+
+    let msg = install_hub_entry_silent(
+        paths,
+        &entry,
+        HubInstallOptions {
+            name: args.name,
+            profile: args.profile,
+            npx: args.npx,
+            disabled: args.disabled,
+            env_values,
+            secret_env_values,
+            header_values,
+            secret_header_values,
+        },
+        true,
+    )
+    .await?;
+    println!("{msg}");
+    Ok(())
+}
+
+/// Installs and configures a [`HubEntry`] silently (safe for TUI mode).
+///
+/// Secrets are ALWAYS stored encrypted in the `infra` namespace and referenced as
+/// `secret://infra/<key>` in `config.toml`. Rolls back secrets and local npm dirs on failure.
+pub(crate) async fn install_hub_entry_silent(
+    paths: &VaultyPaths,
+    entry: &HubEntry,
+    opts: HubInstallOptions,
+    allow_offline_vault: bool,
+) -> anyhow::Result<String> {
+    let mut cfg = load_or_default_config(paths)?;
+    let server_name = opts
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&entry.id)
+        .to_string();
+
+    if cfg.servers.contains_key(&server_name) {
+        bail!("server '{server_name}' already exists (choose a different alias with --name)");
+    }
+
+    let target_profile = opts.profile.as_deref().unwrap_or("default");
+    if !cfg.profiles.contains_key(target_profile) {
+        bail!("unknown profile '{target_profile}' (create it first)");
+    }
+
+    // Validate mandatory env vars & headers before touching vault or disk.
+    for v in &entry.env_vars {
+        if v.required {
+            let present = if v.is_secret {
+                opts.secret_env_values
+                    .get(&v.name)
+                    .is_some_and(|s| !s.is_empty())
+            } else {
+                opts.env_values
+                    .get(&v.name)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || v.default_value.as_deref().is_some_and(|s| !s.is_empty())
+            };
+            if !present {
+                bail!("missing required variable '{}'", v.name);
+            }
+        }
+    }
+    for h in &entry.headers {
+        if h.required {
+            let present = if h.is_secret {
+                opts.secret_header_values
+                    .get(&h.name)
+                    .is_some_and(|s| !s.is_empty())
+            } else {
+                opts.header_values
+                    .get(&h.name)
+                    .is_some_and(|s| !s.trim().is_empty())
+            };
+            if !present {
+                bail!("missing required header '{}'", h.name);
+            }
+        }
+    }
+
+    // Collect infra secrets to store securely.
+    let mut pending_secrets: Vec<(String, Zeroizing<String>)> = Vec::new();
+    let mut srv_cfg = entry.install.to_server_config(!opts.disabled);
+
+    for (k, v) in opts.env_values {
+        if !v.trim().is_empty() {
+            srv_cfg.env.insert(k, v);
+        }
+    }
+    for v in &entry.env_vars {
+        if !v.is_secret && !srv_cfg.env.contains_key(&v.name) {
+            if let Some(ref def) = v.default_value {
+                srv_cfg.env.insert(v.name.clone(), def.clone());
+            }
+        }
+    }
+    for (k, secret) in opts.secret_env_values {
+        if secret.is_empty() {
+            continue;
+        }
+        let hint = entry
+            .env_vars
+            .iter()
+            .find(|e| e.name == k)
+            .and_then(|e| e.secret_key_hint.as_deref());
+        let infra_key = entry.infra_key_for(&k, hint);
+        srv_cfg
+            .env
+            .insert(k, format!("secret://infra/{infra_key}"));
+        pending_secrets.push((infra_key, secret));
+    }
+    for (k, v) in opts.header_values {
+        if !v.trim().is_empty() {
+            srv_cfg.headers.insert(k, v);
+        }
+    }
+    for (k, secret) in opts.secret_header_values {
+        if secret.is_empty() {
+            continue;
+        }
+        let hint = entry
+            .headers
+            .iter()
+            .find(|h| h.name == k)
+            .and_then(|h| h.secret_key_hint.as_deref());
+        let infra_key = entry.infra_key_for(&k, hint);
+        let value_ref = if k.eq_ignore_ascii_case("authorization") {
+            format!("Bearer secret://infra/{infra_key}")
+        } else {
+            format!("secret://infra/{infra_key}")
+        };
+        srv_cfg.headers.insert(k, value_ref);
+        pending_secrets.push((infra_key, secret));
+    }
+
+    // Store infra secrets via daemon IPC (or offline vault for CLI).
+    let mut stored_daemon_keys: Vec<String> = Vec::new();
+    let mut offline_store: Option<Arc<FileVaultStore>> = None;
+    let mut stored_offline_keys: Vec<String> = Vec::new();
+    if !pending_secrets.is_empty() {
+        match try_send_ipc(paths, &IpcRequest::ListSecrets).await? {
+            Some(IpcResponse::Ok { data }) => {
+                let list: SecretsListResponse = serde_json::from_value(data)?;
+                if !list.vault_unlocked {
+                    bail!("vault_locked: unlock the vault before installing a server with secrets");
+                }
+                for (key, secret) in pending_secrets {
+                    match send_ipc(
+                        paths,
+                        &IpcRequest::SetSecret {
+                            namespace: "infra".to_string(),
+                            key: key.clone(),
+                            value: RedactedString::new(secret.as_str()),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(IpcResponse::Ok { .. }) => stored_daemon_keys.push(key),
+                        Ok(IpcResponse::Error { code, message }) => {
+                            rollback_daemon_infra_secrets(paths, stored_daemon_keys).await;
+                            bail!("{code}: {message}");
+                        }
+                        Err(err) => {
+                            rollback_daemon_infra_secrets(paths, stored_daemon_keys).await;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+            None => {
+                if !allow_offline_vault {
+                    bail!("daemon is offline; start Vaulty daemon (System tab) to store secrets");
+                }
+                let store = ensure_unlocked_vault_for_write(paths, false)?;
+                for (key, secret) in pending_secrets {
+                    store
+                        .set(SecretNamespace::Infra, &key, secret)
+                        .with_context(|| format!("failed to store infra secret '{key}'"))?;
+                    stored_offline_keys.push(key);
+                }
+                offline_store = Some(store);
+            }
+        }
+    }
+
+    let rollback_secrets = |store: &Option<Arc<FileVaultStore>>, keys: &[String]| {
+        if let Some(s) = store {
+            for k in keys {
+                let _ = s.delete(SecretNamespace::Infra, k);
+            }
+            s.lock();
+        }
+    };
+
+    // Install npm package locally unless --npx was requested.
+    let mut installed_local: Option<(String, String)> = None;
+    if let HubInstallSpec::Npm {
+        ref package,
+        ref args,
+    } = entry.install
+    {
+        if !opts.npx {
+            let spec = ParsedNpxSpec {
+                package_spec: package.clone(),
+                explicit_bin: None,
+                server_args: args.clone(),
+            };
+            let runner = SystemNpmRunner;
+            match install_local_npm_mcp(paths, &server_name, &spec, &runner).await {
+                Ok(installed) => {
+                    installed_local = Some((
+                        installed.managed_npm.package_name.clone(),
+                        installed.managed_npm.installed_version.clone(),
+                    ));
+                    apply_installed_npm(&mut srv_cfg, installed);
+                }
+                Err(err) => {
+                    rollback_secrets(&offline_store, &stored_offline_keys);
+                    rollback_daemon_infra_secrets(paths, stored_daemon_keys).await;
+                    return Err(err).context(
+                        "failed to install MCP package locally (retry with --npx to skip local install)",
+                    );
+                }
+            }
+        }
+    }
+
+    cfg.servers.insert(server_name.clone(), srv_cfg);
+    if let Some(profile) = cfg.profiles.get_mut(target_profile) {
+        if !profile.servers.contains(&server_name) {
+            profile.servers.push(server_name.clone());
+        }
+    }
+
+    if let Err(err) = save_config_validated(paths, &cfg) {
+        if installed_local.is_some() {
+            let _ = remove_local_npm_mcp(paths, &server_name);
+        }
+        rollback_secrets(&offline_store, &stored_offline_keys);
+        rollback_daemon_infra_secrets(paths, stored_daemon_keys).await;
+        return Err(err);
+    }
+
+    if let Some(s) = offline_store {
+        s.lock();
+    }
+    let _ = notify_reload_silent(paths).await;
+
+    if let Some((pkg, ver)) = installed_local {
+        Ok(format!(
+            "Installed '{server_name}' from Hub ({pkg}@{ver}, profile '{target_profile}')."
+        ))
+    } else {
+        Ok(format!(
+            "Installed '{server_name}' from Hub (profile '{target_profile}')."
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1205,6 +2526,7 @@ pub async fn handle_profile(
                     servers,
                     expose_user_secrets: expose_user_secrets.unwrap_or(true),
                     tools: BTreeMap::new(),
+                    assets: Vec::new(),
                 },
             );
             save_config_validated(paths, &cfg)?;
@@ -2100,6 +3422,559 @@ async fn handle_doctor(paths: &VaultyPaths, json_output: bool) -> anyhow::Result
         return Err(DoctorFailed.into());
     }
     Ok(())
+}
+
+pub(crate) async fn handle_npm_migrate_silent(
+    paths: &VaultyPaths,
+    target: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<String> {
+    let mut cfg = load_or_default_config(paths)?;
+    let names: Vec<String> = match target {
+        Some(name) => {
+            let Some(srv) = cfg.servers.get(name) else {
+                bail!("unknown server '{name}'");
+            };
+            if srv.managed_npm.is_some() {
+                return Ok(format!("Server '{name}' is already installed locally."));
+            }
+            if srv.transport != TransportKind::Stdio
+                || !srv
+                    .command
+                    .as_deref()
+                    .is_some_and(crate::npm_installer::is_npx_command)
+            {
+                bail!("server '{name}' is not an npx stdio server");
+            }
+            vec![name.to_string()]
+        }
+        None => cfg
+            .servers
+            .iter()
+            .filter(|(_, srv)| {
+                srv.transport == TransportKind::Stdio
+                    && srv.managed_npm.is_none()
+                    && srv
+                        .command
+                        .as_deref()
+                        .is_some_and(crate::npm_installer::is_npx_command)
+            })
+            .map(|(n, _)| n.clone())
+            .collect(),
+    };
+
+    let mut eligible = Vec::new();
+    let mut failures = Vec::new();
+    for name in names {
+        let Some(srv) = cfg.servers.get(&name) else {
+            continue;
+        };
+        match parse_npx_invocation(srv.command.as_deref().unwrap_or(""), &srv.args) {
+            NpxDetection::NotNpx => {}
+            NpxDetection::Unsupported(reason) => failures.push((name, reason)),
+            NpxDetection::Supported(spec) => eligible.push((name, spec)),
+        }
+    }
+
+    if dry_run {
+        if eligible.is_empty() && failures.is_empty() {
+            return Ok("No npx servers eligible for migration.".to_string());
+        }
+        return Ok(format!(
+            "Dry run: {} eligible, {} unsupported.",
+            eligible.len(),
+            failures.len()
+        ));
+    }
+
+    let runner = SystemNpmRunner;
+    let mut migrated = 0usize;
+    for (name, spec) in eligible {
+        match install_local_npm_mcp(paths, &name, &spec, &runner).await {
+            Ok(installed) => {
+                if let Some(srv) = cfg.servers.get_mut(&name) {
+                    apply_installed_npm(srv, installed);
+                }
+                migrated += 1;
+            }
+            Err(err) => failures.push((name, err.to_string())),
+        }
+    }
+
+    if migrated > 0 {
+        save_config_validated(paths, &cfg)?;
+        let _ = notify_reload_silent(paths).await;
+    }
+
+    if !failures.is_empty() {
+        let first = failures
+            .first()
+            .map(|(n, e)| format!("{n}: {e}"))
+            .unwrap_or_default();
+        bail!(
+            "Migrated {migrated} server(s), {} failed ({first})",
+            failures.len()
+        );
+    }
+    Ok(format!("Migrated {migrated} npx server(s) locally."))
+}
+
+pub(crate) async fn handle_npm_update_silent(
+    paths: &VaultyPaths,
+    target: Option<&str>,
+) -> anyhow::Result<String> {
+    let mut cfg = load_or_default_config(paths)?;
+    let targets: Vec<(String, ManagedNpmConfig)> = match target {
+        Some(name) => {
+            let Some(srv) = cfg.servers.get(name) else {
+                bail!("unknown server '{name}'");
+            };
+            let Some(ref npm) = srv.managed_npm else {
+                bail!("server '{name}' is not a managed local npm server");
+            };
+            vec![(name.to_string(), npm.clone())]
+        }
+        None => cfg
+            .servers
+            .iter()
+            .filter_map(|(n, srv)| srv.managed_npm.clone().map(|npm| (n.clone(), npm)))
+            .collect(),
+    };
+
+    if targets.is_empty() {
+        return Ok("No managed local npm servers configured.".to_string());
+    }
+
+    let runner = SystemNpmRunner;
+    let mut updated = 0usize;
+    let mut up_to_date = 0usize;
+    let mut failures = Vec::new();
+    let mut any_changed = false;
+
+    for (name, old_npm) in targets {
+        let spec = ParsedNpxSpec {
+            package_spec: old_npm.package.clone(),
+            explicit_bin: old_npm.explicit_bin.clone(),
+            server_args: old_npm.server_args.clone(),
+        };
+        match install_local_npm_mcp(paths, &name, &spec, &runner).await {
+            Ok(installed) => {
+                if installed.managed_npm.installed_version != old_npm.installed_version
+                    || installed.managed_npm.bin_path != old_npm.bin_path
+                {
+                    updated += 1;
+                } else {
+                    up_to_date += 1;
+                }
+                if let Some(srv) = cfg.servers.get_mut(&name) {
+                    apply_installed_npm(srv, installed);
+                }
+                any_changed = true;
+            }
+            Err(err) => failures.push((name, err.to_string())),
+        }
+    }
+
+    if any_changed {
+        save_config_validated(paths, &cfg)?;
+        let _ = notify_reload_silent(paths).await;
+    }
+
+    if !failures.is_empty() {
+        let first = failures
+            .first()
+            .map(|(n, e)| format!("{n}: {e}"))
+            .unwrap_or_default();
+        bail!(
+            "Updated {updated}, {up_to_date} up to date, {} failed ({first})",
+            failures.len()
+        );
+    }
+    Ok(format!(
+        "npm update complete: {updated} updated, {up_to_date} up to date."
+    ))
+}
+
+pub(crate) async fn import_servers_silent(
+    paths: &VaultyPaths,
+    clients: Vec<String>,
+    dry_run: bool,
+    npx: bool,
+) -> anyhow::Result<String> {
+    let detected = detect_installed_clients(Platform::current(), &|k| env::var(k).ok());
+    let targets: Vec<DetectedClient> = if !clients.is_empty() {
+        let mut selected = Vec::new();
+        for id in &clients {
+            if let Some(c) = detected.iter().find(|c| c.id == *id) {
+                selected.push(c.clone());
+            } else {
+                bail!("unknown client id '{id}'");
+            }
+        }
+        selected
+    } else {
+        detected.into_iter().filter(|c| c.exists).collect()
+    };
+
+    if targets.is_empty() {
+        return Ok("No local MCP client configs detected to import.".to_string());
+    }
+
+    let mut cfg = load_or_default_config(paths)?;
+    if dry_run {
+        let mem_store = InMemorySecretStore::unlocked();
+        let summary = import_from_clients(&targets, &mut cfg, &mem_store)?;
+        let (candidates, warnings) = if npx {
+            (Vec::new(), Vec::new())
+        } else {
+            collect_import_npx_candidates(&cfg, &summary.imported_servers)
+        };
+        return Ok(format!(
+            "Dry run: {} server(s), {} dup skipped, {} local npm candidate(s), {} warning(s).",
+            summary.imported_servers.len(),
+            summary.skipped_duplicates.len(),
+            candidates.len(),
+            warnings.len()
+        ));
+    }
+
+    let (summary, installed_local, warnings) =
+        match try_send_ipc(paths, &IpcRequest::ListSecrets).await? {
+            Some(IpcResponse::Ok { data }) => {
+                let list: SecretsListResponse = serde_json::from_value(data)?;
+                if !list.vault_unlocked {
+                    bail!("vault_locked: unlock the vault before importing secrets");
+                }
+                let staging = StagingSecretStore::with_existing_infra_keys(list.infra_keys);
+                let summary = import_from_clients(&targets, &mut cfg, &staging)?;
+                let (installed_local, warnings) = if npx {
+                    (Vec::new(), Vec::new())
+                } else {
+                    install_imported_npx_servers(paths, &mut cfg, &summary.imported_servers).await
+                };
+                let pending = staging.take_pending();
+                let mut pushed_keys = Vec::with_capacity(pending.len());
+                for (key, secret) in pending {
+                    match send_ipc(
+                        paths,
+                        &IpcRequest::SetSecret {
+                            namespace: "infra".to_string(),
+                            key: key.clone(),
+                            value: RedactedString::new(secret.as_str()),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(IpcResponse::Ok { .. }) => pushed_keys.push(key),
+                        Ok(IpcResponse::Error { code, message }) => {
+                            for name in &installed_local {
+                                let _ = remove_local_npm_mcp(paths, name);
+                            }
+                            rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                            bail!("{code}: {message}");
+                        }
+                        Err(err) => {
+                            for name in &installed_local {
+                                let _ = remove_local_npm_mcp(paths, name);
+                            }
+                            rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                            return Err(err);
+                        }
+                    }
+                }
+                if !summary.imported_servers.is_empty() {
+                    if let Err(err) = save_config_validated(paths, &cfg) {
+                        for name in &installed_local {
+                            let _ = remove_local_npm_mcp(paths, name);
+                        }
+                        rollback_daemon_infra_secrets(paths, pushed_keys).await;
+                        return Err(err);
+                    }
+                    let _ = notify_reload_silent(paths).await;
+                }
+                (summary, installed_local, warnings)
+            }
+            Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+            None => bail!("daemon is offline; start Vaulty daemon (System tab) before importing"),
+        };
+
+    let warn_note = if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(", {} warning(s) (kept npx)", warnings.len())
+    };
+    Ok(format!(
+        "Imported {} server(s) ({} local npm, {} dup skipped{warn_note}).",
+        summary.imported_servers.len(),
+        installed_local.len(),
+        summary.skipped_duplicates.len(),
+    ))
+}
+
+pub(crate) async fn connect_client_silent(
+    paths: &VaultyPaths,
+    args: ConnectArgs,
+) -> anyhow::Result<String> {
+    let mut cfg = load_or_default_config(paths)?;
+    let (connector, target_path) =
+        resolve_connector_and_path(&args.client, args.config_path.as_deref())?;
+
+    let (profile_name, exposure_mode, servers_list) = if let Some(srv) = &args.server {
+        if !cfg.servers.contains_key(srv) {
+            bail!("unknown server '{srv}'");
+        }
+        (
+            "default".to_string(),
+            ExposureMode::PerServer,
+            vec![srv.clone()],
+        )
+    } else {
+        let p_name = args
+            .profile
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let Some(p) = cfg.profiles.get(&p_name) else {
+            bail!("unknown profile '{p_name}'");
+        };
+        (p_name, args.exposure.into(), p.servers.clone())
+    };
+
+    let transport = match args.mode {
+        Some(ConnectMode::Bridge) => ClientTransportKind::Stdio,
+        Some(ConnectMode::Http) => ClientTransportKind::Http,
+        None => connector.preferred_transport(),
+    };
+
+    let binding = ClientBinding {
+        profile: profile_name.clone(),
+        mode: exposure_mode,
+        transport,
+        managed_entries: Vec::new(),
+    };
+
+    let existing_raw = if target_path.exists() {
+        Some(
+            fs::read_to_string(&target_path)
+                .with_context(|| format!("failed to read {}", target_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    let vaulty_bin = env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "vaulty".to_string());
+
+    if args.dry_run {
+        let preview_token =
+            (transport == ClientTransportKind::Http).then_some("REDACTED_PREVIEW_TOKEN");
+        let plan = connector.plan_connect(
+            existing_raw.as_deref(),
+            &target_path,
+            &binding,
+            cfg.daemon.port,
+            preview_token,
+            &vaulty_bin,
+            &servers_list,
+        )?;
+        let state = if plan.diff_preview.is_empty() {
+            "no changes"
+        } else {
+            "changes pending"
+        };
+        return Ok(format!(
+            "Dry run connect '{}' ({:?}): {state}",
+            args.client, transport
+        ));
+    }
+
+    paths.ensure_dirs()?;
+    let was_connected_http = cfg
+        .clients
+        .get(&args.client)
+        .is_some_and(|b| b.transport == ClientTransportKind::Http);
+
+    let (raw_token, token_hash) = if transport == ClientTransportKind::Http {
+        let tok = generate_random_hex(32);
+        let hash = sha256_hex(tok.as_str());
+        (Some(tok), Some(hash))
+    } else {
+        (None, None)
+    };
+
+    let plan = connector.plan_connect(
+        existing_raw.as_deref(),
+        &target_path,
+        &binding,
+        cfg.daemon.port,
+        raw_token.as_deref().map(String::as_str),
+        &vaulty_bin,
+        &servers_list,
+    )?;
+
+    let registered_daemon = if let Some(hash) = token_hash.as_deref() {
+        match try_send_ipc(
+            paths,
+            &IpcRequest::RegisterLocalToken {
+                client_id: args.client.clone(),
+                profile: profile_name.clone(),
+                token_hash: hash.to_string(),
+            },
+        )
+        .await?
+        {
+            Some(IpcResponse::Ok { .. }) => true,
+            Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+            None => {
+                let store = StateStore::new(paths.state_file())?;
+                store.register_local_token_hash(&args.client, &profile_name, hash)?;
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if let Err(err) = apply_connect_plan(&paths.backups_dir(), &plan) {
+        if let Some(hash) = token_hash.as_deref() {
+            if registered_daemon {
+                let _ = send_ipc(
+                    paths,
+                    &IpcRequest::RevokeLocalTokenHash {
+                        client_id: args.client.clone(),
+                        token_hash: hash.to_string(),
+                    },
+                )
+                .await;
+            } else if let Ok(store) = StateStore::new(paths.state_file()) {
+                let _ = store.revoke_local_token_hash(&args.client, hash);
+            }
+        }
+        return Err(err.into());
+    }
+
+    let mut updated_binding = binding;
+    updated_binding.managed_entries = plan.managed_entries;
+    cfg.clients.insert(args.client.clone(), updated_binding);
+    if let Err(err) = save_config_validated(paths, &cfg) {
+        if let Some(hash) = token_hash.as_deref() {
+            if registered_daemon {
+                let _ = send_ipc(
+                    paths,
+                    &IpcRequest::RevokeLocalTokenHash {
+                        client_id: args.client.clone(),
+                        token_hash: hash.to_string(),
+                    },
+                )
+                .await;
+            } else if let Ok(store) = StateStore::new(paths.state_file()) {
+                let _ = store.revoke_local_token_hash(&args.client, hash);
+            }
+        }
+        return Err(err);
+    }
+
+    if was_connected_http {
+        if let Some(hash) = token_hash.as_deref() {
+            if registered_daemon {
+                let _ = send_ipc(
+                    paths,
+                    &IpcRequest::PruneLocalTokens {
+                        client_id: args.client.clone(),
+                        keep_token_hash: hash.to_string(),
+                    },
+                )
+                .await;
+            } else if let Ok(store) = StateStore::new(paths.state_file()) {
+                let _ = store.revoke_local_tokens_except(&args.client, hash);
+            }
+        } else {
+            let _ = try_send_ipc(
+                paths,
+                &IpcRequest::RevokeLocalTokens {
+                    client_id: args.client.clone(),
+                },
+            )
+            .await;
+        }
+    }
+
+    let _ = notify_reload_silent(paths).await;
+    Ok(format!("Connected '{}' via {:?}.", args.client, transport))
+}
+
+pub(crate) async fn disconnect_client_silent(
+    paths: &VaultyPaths,
+    client_id: &str,
+    config_path: Option<&Path>,
+) -> anyhow::Result<String> {
+    let mut cfg = load_or_default_config(paths)?;
+    let (connector, target_path) = resolve_connector_and_path(client_id, config_path)?;
+    let managed_entries = cfg
+        .clients
+        .get(client_id)
+        .map(|b| b.managed_entries.clone())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| vec!["vaulty".to_string()]);
+
+    if target_path.exists() {
+        let existing_raw = fs::read_to_string(&target_path)
+            .with_context(|| format!("failed to read {}", target_path.display()))?;
+        let plan = connector.plan_disconnect(&existing_raw, &target_path, &managed_entries)?;
+        let _ = apply_connect_plan(&paths.backups_dir(), &plan)?;
+    }
+
+    if cfg.clients.remove(client_id).is_some() {
+        save_config_validated(paths, &cfg)?;
+    }
+
+    let revoked = match try_send_ipc(
+        paths,
+        &IpcRequest::RevokeLocalTokens {
+            client_id: client_id.to_string(),
+        },
+    )
+    .await?
+    {
+        Some(IpcResponse::Ok { data }) => data
+            .get("revoked")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+        Some(IpcResponse::Error { code, message }) => bail!("{code}: {message}"),
+        None => {
+            if paths.state_file().exists() {
+                StateStore::new(paths.state_file())?.revoke_local_tokens_for_client(client_id)?
+            } else {
+                0
+            }
+        }
+    };
+
+    let _ = notify_reload_silent(paths).await;
+    Ok(format!(
+        "Disconnected '{client_id}' (revoked {revoked} token(s))."
+    ))
+}
+
+pub(crate) async fn daemon_up_silent(paths: &VaultyPaths) -> anyhow::Result<String> {
+    ensure_daemon_running(paths).await?;
+    Ok("Vaulty daemon is running.".to_string())
+}
+
+pub(crate) async fn daemon_down_silent(paths: &VaultyPaths) -> anyhow::Result<String> {
+    let endpoint = paths.ipc_endpoint();
+    match tokio::time::timeout(
+        IPC_TIMEOUT,
+        IpcClient::request(&endpoint, &IpcRequest::Shutdown),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::Ok { .. })) => Ok("Vaulty daemon shutting down.".to_string()),
+        Ok(Ok(IpcResponse::Error { code, message })) => bail!("{code}: {message}"),
+        Ok(Err(_)) => Ok("Vaulty daemon is not running.".to_string()),
+        Err(_) => bail!("timed out waiting for Vaulty daemon to shut down"),
+    }
 }
 
 #[cfg(test)]

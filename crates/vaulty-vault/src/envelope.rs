@@ -29,6 +29,8 @@ pub struct VaultPayload {
     pub user: BTreeMap<String, String>,
     #[serde(default)]
     pub oauth_signing_seed_b64: Option<String>,
+    #[serde(default)]
+    pub asset_master_key_b64: Option<String>,
 }
 
 impl fmt::Debug for VaultPayload {
@@ -37,6 +39,7 @@ impl fmt::Debug for VaultPayload {
             .field("infra_count", &self.infra.len())
             .field("user_count", &self.user.len())
             .field("has_oauth_seed", &self.oauth_signing_seed_b64.is_some())
+            .field("has_asset_master_key", &self.asset_master_key_b64.is_some())
             .finish()
     }
 }
@@ -51,6 +54,9 @@ impl Drop for VaultPayload {
         }
         if let Some(seed) = &mut self.oauth_signing_seed_b64 {
             seed.zeroize();
+        }
+        if let Some(key) = &mut self.asset_master_key_b64 {
+            key.zeroize();
         }
     }
 }

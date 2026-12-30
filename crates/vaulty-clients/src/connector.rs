@@ -340,6 +340,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 lifecycle: LifecycleMode::Shared,
                 idle_timeout_secs: 300,
+                managed_npm: None,
             },
             extracted_secrets: vec![(
                 "github_token".into(),

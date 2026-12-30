@@ -29,13 +29,16 @@ pub struct ImportSummary {
     pub errors: Vec<(String, String)>,
 }
 
-fn non_empty_env(env_get: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
+pub(crate) fn non_empty_env(
+    env_get: &dyn Fn(&str) -> Option<String>,
+    key: &str,
+) -> Option<PathBuf> {
     env_get(key)
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
 }
 
-fn join_segments(base: PathBuf, segments: &[&str]) -> PathBuf {
+pub(crate) fn join_segments(base: PathBuf, segments: &[&str]) -> PathBuf {
     let mut path = base;
     for seg in segments {
         path.push(seg);
@@ -43,7 +46,7 @@ fn join_segments(base: PathBuf, segments: &[&str]) -> PathBuf {
     path
 }
 
-fn home_relative(
+pub(crate) fn home_relative(
     platform: Platform,
     env_get: &dyn Fn(&str) -> Option<String>,
     unix_segments: &[&str],
@@ -58,7 +61,7 @@ fn home_relative(
     }
 }
 
-fn appdata_or_home_config(
+pub(crate) fn appdata_or_home_config(
     platform: Platform,
     env_get: &dyn Fn(&str) -> Option<String>,
     mac_segments: &[&str],

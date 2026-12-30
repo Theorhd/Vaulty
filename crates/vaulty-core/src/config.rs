@@ -26,6 +26,8 @@ pub struct Config {
     pub user_secrets: BTreeMap<String, UserSecretPolicy>,
     #[serde(default)]
     pub clients: BTreeMap<String, ClientBinding>,
+    #[serde(default)]
+    pub assets: BTreeMap<String, AssetConfig>,
 }
 
 impl Default for Config {
@@ -38,6 +40,7 @@ impl Default for Config {
             profiles: default_profiles(),
             user_secrets: BTreeMap::new(),
             clients: BTreeMap::new(),
+            assets: BTreeMap::new(),
         }
     }
 }
@@ -152,6 +155,30 @@ pub enum LifecycleMode {
     PerSession,
 }
 
+/// Metadata for an `npx`-origin MCP server installed locally under `<state_dir>/mcp-packages/<server>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedNpmConfig {
+    /// Original npm package specification (e.g. `@modelcontextprotocol/server-github` or `@pkg/foo@1.2.3`).
+    pub package: String,
+    /// Canonical installed package name inside `node_modules`.
+    pub package_name: String,
+    /// Resolved version from the installed package's `package.json`.
+    pub installed_version: String,
+    /// Selected binary name from `package.json` `bin`.
+    pub bin_name: String,
+    /// Absolute path to the resolved entry point inside `<state_dir>/mcp-packages/<server>`.
+    pub bin_path: String,
+    /// Whether the server is launched via `node <bin_path>` (`true`) or `<bin_path>` directly (`false`).
+    #[serde(default)]
+    pub run_with_node: bool,
+    /// Explicit binary name originally passed via `npx -p <pkg> <bin>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_bin: Option<String>,
+    /// Arguments forwarded to the MCP server (excluding the entry point path).
+    #[serde(default)]
+    pub server_args: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_true")]
@@ -171,6 +198,8 @@ pub struct ServerConfig {
     pub lifecycle: LifecycleMode,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_npm: Option<ManagedNpmConfig>,
 }
 
 fn default_true() -> bool {
@@ -189,6 +218,8 @@ pub struct ProfileConfig {
     pub expose_user_secrets: bool,
     #[serde(default)]
     pub tools: BTreeMap<String, ToolFilter>,
+    #[serde(default)]
+    pub assets: Vec<String>,
 }
 
 impl Default for ProfileConfig {
@@ -197,6 +228,7 @@ impl Default for ProfileConfig {
             servers: Vec::new(),
             expose_user_secrets: true,
             tools: BTreeMap::new(),
+            assets: Vec::new(),
         }
     }
 }
@@ -264,6 +296,116 @@ pub struct ClientBinding {
     pub managed_entries: Vec<String>,
 }
 
+/// Canonical built-in local client identifiers recognized by Vaulty.
+pub const KNOWN_CLIENT_IDS: &[&str] = &[
+    "claude_desktop",
+    "claude_code",
+    "codex",
+    "antigravity",
+    "gemini_cli",
+    "cursor",
+    "windsurf",
+    "vscode",
+];
+
+/// Category of a managed encrypted asset stored in Vaulty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Skill,
+    Rule,
+    Command,
+    Agent,
+    File,
+}
+
+impl AssetKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Rule => "rule",
+            Self::Command => "command",
+            Self::Agent => "agent",
+            Self::File => "file",
+        }
+    }
+}
+
+/// Deployment scope of an encrypted asset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetScope {
+    #[default]
+    Global,
+    Project,
+}
+
+impl AssetScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+        }
+    }
+}
+
+/// Non-sensitive metadata for an encrypted asset stored under `<config_dir>/assets/<id>.vasset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetConfig {
+    pub kind: AssetKind,
+    #[serde(default)]
+    pub scope: AssetScope,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub bundle_sha256: String,
+    #[serde(default)]
+    pub clients: Vec<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub projects: Vec<String>,
+}
+
+impl AssetConfig {
+    #[must_use]
+    pub fn new(kind: AssetKind, scope: AssetScope, bundle_sha256: impl Into<String>) -> Self {
+        Self {
+            kind,
+            scope,
+            description: String::new(),
+            tags: Vec::new(),
+            enabled: true,
+            sensitive: false,
+            bundle_sha256: bundle_sha256.into(),
+            clients: Vec::new(),
+            targets: Vec::new(),
+            projects: Vec::new(),
+        }
+    }
+}
+
+/// Validates an asset identifier (`[a-zA-Z0-9._-]`, 1..=64 chars, no leading `.`/`-`, no `..`).
+#[must_use]
+pub fn is_valid_asset_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false;
+    }
+    if id.starts_with('.') || id.starts_with('-') || id.contains("..") {
+        return false;
+    }
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl Config {
     pub fn parse_toml(raw: &str) -> Result<Self, CoreError> {
         let cfg: Self = toml::from_str(raw)?;
@@ -326,12 +468,31 @@ impl Config {
                             "stdio server '{name}' requires a non-empty 'command'"
                         )));
                     }
+                    if let Some(ref npm) = server.managed_npm {
+                        for (field, value) in [
+                            ("package", npm.package.as_str()),
+                            ("package_name", npm.package_name.as_str()),
+                            ("bin_name", npm.bin_name.as_str()),
+                            ("bin_path", npm.bin_path.as_str()),
+                        ] {
+                            if value.trim().is_empty() || value.contains('\0') {
+                                return Err(CoreError::ConfigValidation(format!(
+                                    "server '{name}' managed_npm.{field} must be non-empty and free of NUL bytes"
+                                )));
+                            }
+                        }
+                    }
                 }
                 TransportKind::Http | TransportKind::Sse => {
                     let url = server.url.as_deref().unwrap_or("").trim();
                     if !url.starts_with("http://") && !url.starts_with("https://") {
                         return Err(CoreError::ConfigValidation(format!(
                             "remote server '{name}' requires an http:// or https:// 'url'"
+                        )));
+                    }
+                    if server.managed_npm.is_some() {
+                        return Err(CoreError::ConfigValidation(format!(
+                            "server '{name}' cannot define managed_npm on non-stdio transport"
                         )));
                     }
                 }
@@ -359,6 +520,13 @@ impl Config {
                 if !self.servers.contains_key(srv) {
                     return Err(CoreError::ConfigValidation(format!(
                         "profile '{profile_name}' tool filter references unknown server '{srv}'"
+                    )));
+                }
+            }
+            for asset_id in &profile.assets {
+                if !self.assets.contains_key(asset_id) {
+                    return Err(CoreError::ConfigValidation(format!(
+                        "profile '{profile_name}' references unknown asset '{asset_id}'"
                     )));
                 }
             }
@@ -419,6 +587,40 @@ impl Config {
                     "clients.{client_id}.profile '{}' does not exist in [profiles]",
                     binding.profile
                 )));
+            }
+        }
+
+        for (asset_id, asset) in &self.assets {
+            if !is_valid_asset_id(asset_id) {
+                return Err(CoreError::ConfigValidation(format!(
+                    "asset id '{asset_id}' must be 1-64 ASCII [a-zA-Z0-9._-] characters, not start with '.' or '-', and not contain '..'"
+                )));
+            }
+            for client_id in &asset.clients {
+                if !KNOWN_CLIENT_IDS.contains(&client_id.as_str()) {
+                    return Err(CoreError::ConfigValidation(format!(
+                        "assets.{asset_id}.clients contains unknown client '{client_id}'"
+                    )));
+                }
+            }
+            if asset.kind == AssetKind::File && asset.targets.is_empty() {
+                return Err(CoreError::ConfigValidation(format!(
+                    "assets.{asset_id} of kind 'file' requires at least one entry in 'targets'"
+                )));
+            }
+            for target in &asset.targets {
+                if target.trim().is_empty() || target.contains('\0') {
+                    return Err(CoreError::ConfigValidation(format!(
+                        "assets.{asset_id}.targets contains an empty or invalid path"
+                    )));
+                }
+            }
+            for project in &asset.projects {
+                if project.trim().is_empty() || project.contains('\0') {
+                    return Err(CoreError::ConfigValidation(format!(
+                        "assets.{asset_id}.projects contains an empty or invalid path"
+                    )));
+                }
             }
         }
 
@@ -638,6 +840,7 @@ transport = "http"
                     headers: BTreeMap::new(),
                     lifecycle: LifecycleMode::Shared,
                     idle_timeout_secs: 300,
+                    managed_npm: None,
                 },
             );
             assert!(
@@ -671,5 +874,123 @@ transport = "http"
                 "expected user_secrets key {key:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn validates_assets_config_and_rejects_invalid_entries() {
+        let mut cfg = Config::default();
+        let mut skill = AssetConfig::new(AssetKind::Skill, AssetScope::Global, "abc123");
+        skill.clients = vec!["claude_code".into(), "cursor".into()];
+        cfg.assets.insert("rust-pro".into(), skill);
+
+        let mut file_asset = AssetConfig::new(AssetKind::File, AssetScope::Global, "def456");
+        file_asset.sensitive = true;
+        file_asset.targets = vec!["~/.config/demo/app.env".into()];
+        cfg.assets.insert("demo-env".into(), file_asset);
+
+        cfg.profiles.get_mut("default").unwrap().assets = vec!["rust-pro".into()];
+        let serialized = cfg.to_toml_string().unwrap();
+        let reparsed = Config::parse_toml(&serialized).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        for bad_id in ["", ".hidden", "-dash", "a..b", "a/b", "bad id"] {
+            let mut bad = Config::default();
+            bad.assets.insert(
+                bad_id.into(),
+                AssetConfig::new(AssetKind::Skill, AssetScope::Global, "abc"),
+            );
+            assert!(matches!(
+                bad.validate(),
+                Err(CoreError::ConfigValidation(_))
+            ));
+        }
+
+        let mut bad_client = Config::default();
+        let mut a = AssetConfig::new(AssetKind::Skill, AssetScope::Global, "abc");
+        a.clients = vec!["unknown_client".into()];
+        bad_client.assets.insert("s1".into(), a);
+        assert!(matches!(
+            bad_client.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+
+        let mut bad_file = Config::default();
+        bad_file.assets.insert(
+            "f1".into(),
+            AssetConfig::new(AssetKind::File, AssetScope::Global, "abc"),
+        );
+        assert!(matches!(
+            bad_file.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+
+        let mut bad_profile_asset = Config::default();
+        bad_profile_asset
+            .profiles
+            .get_mut("default")
+            .unwrap()
+            .assets = vec!["missing-asset".into()];
+        assert!(matches!(
+            bad_profile_asset.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+    }
+
+    #[test]
+    fn validates_and_roundtrips_managed_npm_config() {
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "github".to_string(),
+            ServerConfig {
+                enabled: true,
+                transport: TransportKind::Stdio,
+                command: Some("node".into()),
+                args: vec!["/state/mcp-packages/github/node_modules/pkg/index.js".into(), "--flag".into()],
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                lifecycle: LifecycleMode::Shared,
+                idle_timeout_secs: 300,
+                managed_npm: Some(ManagedNpmConfig {
+                    package: "@modelcontextprotocol/server-github".into(),
+                    package_name: "@modelcontextprotocol/server-github".into(),
+                    installed_version: "2025.4.8".into(),
+                    bin_name: "mcp-server-github".into(),
+                    bin_path: "/state/mcp-packages/github/node_modules/pkg/index.js".into(),
+                    run_with_node: true,
+                    explicit_bin: None,
+                    server_args: vec!["--flag".into()],
+                }),
+            },
+        );
+
+        let rendered = cfg.to_toml_string().unwrap();
+        let reparsed = Config::parse_toml(&rendered).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        // Reject managed_npm on non-stdio transport.
+        let mut bad_http = cfg.clone();
+        let srv = bad_http.servers.get_mut("github").unwrap();
+        srv.transport = TransportKind::Http;
+        srv.url = Some("https://example.com/mcp".into());
+        assert!(matches!(
+            bad_http.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+
+        // Reject empty required managed_npm fields.
+        let mut bad_field = cfg;
+        bad_field
+            .servers
+            .get_mut("github")
+            .unwrap()
+            .managed_npm
+            .as_mut()
+            .unwrap()
+            .bin_path = "   ".into();
+        assert!(matches!(
+            bad_field.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
     }
 }

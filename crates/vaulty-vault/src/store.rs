@@ -46,6 +46,8 @@ pub trait SecretStore: Send + Sync {
     fn list_keys(&self, ns: SecretNamespace) -> Result<Vec<String>, VaultError>;
     fn get_oauth_signing_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError>;
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError>;
+    fn get_asset_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError>;
+    fn get_or_create_asset_master_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError>;
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +130,18 @@ impl SecretStore for InMemorySecretStore {
         let payload = guard.as_mut().ok_or(VaultError::Locked)?;
         extract_or_init_seed(payload)
     }
+
+    fn get_asset_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        let guard = self.inner.read().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_ref().ok_or(VaultError::Locked)?;
+        extract_key_32(&payload.asset_master_key_b64, "asset master key")
+    }
+
+    fn get_or_create_asset_master_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let mut guard = self.inner.write().map_err(|_| VaultError::Locked)?;
+        let payload = guard.as_mut().ok_or(VaultError::Locked)?;
+        extract_or_init_key_32(&mut payload.asset_master_key_b64, "asset master key")
+    }
 }
 
 fn namespace_map(payload: &VaultPayload, ns: SecretNamespace) -> &BTreeMap<String, String> {
@@ -147,32 +161,46 @@ fn namespace_map_mut(
     }
 }
 
-fn extract_seed(payload: &VaultPayload) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
-    let Some(b64) = &payload.oauth_signing_seed_b64 else {
+fn extract_key_32(
+    slot: &Option<String>,
+    label: &str,
+) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+    let Some(b64) = slot else {
         return Ok(None);
     };
     let bytes = Zeroizing::new(
         STANDARD
             .decode(b64.as_bytes())
-            .map_err(|e| VaultError::InvalidEnvelope(format!("bad oauth seed: {e}")))?,
+            .map_err(|e| VaultError::InvalidEnvelope(format!("bad {label}: {e}")))?,
     );
     if bytes.len() != 32 {
-        return Err(VaultError::InvalidEnvelope(
-            "invalid oauth seed length".into(),
-        ));
+        return Err(VaultError::InvalidEnvelope(format!(
+            "invalid {label} length"
+        )));
     }
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&bytes);
     Ok(Some(out))
 }
 
-fn extract_or_init_seed(payload: &mut VaultPayload) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-    if let Some(seed) = extract_seed(payload)? {
-        return Ok(seed);
+fn extract_or_init_key_32(
+    slot: &mut Option<String>,
+    label: &str,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    if let Some(key) = extract_key_32(slot, label)? {
+        return Ok(key);
     }
-    let seed = generate_random_32();
-    payload.oauth_signing_seed_b64 = Some(STANDARD.encode(seed.as_slice()));
-    Ok(seed)
+    let key = generate_random_32();
+    *slot = Some(STANDARD.encode(key.as_slice()));
+    Ok(key)
+}
+
+fn extract_seed(payload: &VaultPayload) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+    extract_key_32(&payload.oauth_signing_seed_b64, "oauth seed")
+}
+
+fn extract_or_init_seed(payload: &mut VaultPayload) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    extract_or_init_key_32(&mut payload.oauth_signing_seed_b64, "oauth seed")
 }
 
 enum UnlockSecret {
@@ -453,6 +481,39 @@ impl SecretStore for FileVaultStore {
             }
         }
         Ok(seed)
+    }
+
+    fn get_asset_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        let guard = self.state.read().map_err(|_| VaultError::Locked)?;
+        let unlocked = guard.as_ref().ok_or(VaultError::Locked)?;
+        let timeout = self.auto_lock.read().ok().and_then(|g| *g);
+        if let Some(limit) = timeout {
+            if unlocked.last_activity.elapsed() >= limit {
+                return Err(VaultError::Locked);
+            }
+        }
+        extract_key_32(&unlocked.payload.asset_master_key_b64, "asset master key")
+    }
+
+    fn get_or_create_asset_master_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
+        self.check_auto_lock(&mut guard);
+        let unlocked = guard.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.last_activity = Instant::now();
+        let had_key = unlocked.payload.asset_master_key_b64.is_some();
+        let key = extract_or_init_key_32(
+            &mut unlocked.payload.asset_master_key_b64,
+            "asset master key",
+        )?;
+        if !had_key {
+            if let Err(e) = Self::persist(&self.path, unlocked) {
+                if let Some(mut k) = unlocked.payload.asset_master_key_b64.take() {
+                    k.zeroize();
+                }
+                return Err(e);
+            }
+        }
+        Ok(key)
     }
 }
 
@@ -888,5 +949,38 @@ mod tests {
             store.get_oauth_signing_seed(),
             Err(VaultError::Locked)
         ));
+    }
+
+    #[test]
+    fn asset_master_key_persists_is_read_only_on_get_and_redacted_in_debug() {
+        let mem = InMemorySecretStore::unlocked();
+        assert!(mem.get_asset_master_key().unwrap().is_none());
+        let mem_key = mem.get_or_create_asset_master_key().unwrap();
+        assert_eq!(
+            mem.get_asset_master_key().unwrap().unwrap().as_slice(),
+            mem_key.as_slice()
+        );
+        assert_eq!(
+            mem.get_or_create_asset_master_key().unwrap().as_slice(),
+            mem_key.as_slice()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keyring = Arc::new(MockKeyring::default());
+        let store = FileVaultStore::new(vault_path.clone(), keyring.clone());
+        store.init_keyring().unwrap();
+
+        assert!(store.get_asset_master_key().unwrap().is_none());
+        let created = store.get_or_create_asset_master_key().unwrap();
+        let dbg = format!("{store:?}");
+        assert!(!dbg.contains(&STANDARD.encode(created.as_slice())));
+
+        let reopened = FileVaultStore::new(vault_path, keyring);
+        reopened.unlock_keyring().unwrap();
+        assert_eq!(
+            reopened.get_asset_master_key().unwrap().unwrap().as_slice(),
+            created.as_slice()
+        );
     }
 }

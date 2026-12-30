@@ -3495,13 +3495,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vaulty-assets"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "hex",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.24",
+ "vaulty-clients",
+ "vaulty-core",
+ "vaulty-vault",
+ "zeroize",
+]
+
+[[package]]
 name = "vaulty-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "crossterm",
  "ratatui",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",
@@ -3512,6 +3533,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vaulty-assets",
  "vaulty-clients",
  "vaulty-core",
  "vaulty-mcp",

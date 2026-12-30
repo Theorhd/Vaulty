@@ -110,6 +110,117 @@ pub enum IpcRequest {
     UnlockVault {
         passphrase: Option<RedactedString>,
     },
+    ListAssets {
+        #[serde(default)]
+        kind: Option<crate::config::AssetKind>,
+        #[serde(default)]
+        scope: Option<crate::config::AssetScope>,
+        #[serde(default)]
+        client: Option<String>,
+    },
+    ShowAsset {
+        id: String,
+        #[serde(default)]
+        include_files: bool,
+        #[serde(default)]
+        cat_file: Option<String>,
+        #[serde(default)]
+        reveal_sensitive: bool,
+    },
+    AssetStatus {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        kind: Option<crate::config::AssetKind>,
+        #[serde(default)]
+        client: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    AddAsset {
+        id: String,
+        source_path: String,
+        #[serde(default)]
+        kind: Option<crate::config::AssetKind>,
+        #[serde(default)]
+        scope: crate::config::AssetScope,
+        #[serde(default)]
+        clients: Vec<String>,
+        #[serde(default)]
+        targets: Vec<String>,
+        #[serde(default)]
+        projects: Vec<String>,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        sensitive: bool,
+        #[serde(default)]
+        allow_secrets: bool,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    ImportAssets {
+        #[serde(default)]
+        clients: Vec<String>,
+        #[serde(default)]
+        kinds: Vec<crate::config::AssetKind>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        prefer: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        allow_secrets: bool,
+    },
+    SyncAssets {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        kind: Option<crate::config::AssetKind>,
+        #[serde(default)]
+        clients: Vec<String>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        all_projects: bool,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        prune: bool,
+    },
+    PullAsset {
+        id: String,
+        from: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        allow_secrets: bool,
+    },
+    UninstallAsset {
+        id: String,
+        #[serde(default)]
+        clients: Vec<String>,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    RemoveAsset {
+        id: String,
+        #[serde(default)]
+        uninstall: bool,
+    },
+    ToggleAsset {
+        id: String,
+        enabled: bool,
+    },
     SubscribeEvents,
     Shutdown,
 }
@@ -234,6 +345,7 @@ pub enum DaemonEvent {
         reason: String,
     },
     TunnelStateChanged(TunnelStatusSnapshot),
+    AssetsChanged,
     Log(LogEntryDto),
 }
 

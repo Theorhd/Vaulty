@@ -269,6 +269,7 @@ async fn daemon_and_bridge_e2e_lifecycle() {
             headers: BTreeMap::new(),
             lifecycle: LifecycleMode::Shared,
             idle_timeout_secs: 300,
+            managed_npm: None,
         },
     );
     cfg.profiles.insert(
@@ -277,6 +278,7 @@ async fn daemon_and_bridge_e2e_lifecycle() {
             servers: vec!["mock_http".into()],
             expose_user_secrets: true,
             tools: BTreeMap::new(),
+            assets: Vec::new(),
         },
     );
     cfg.user_secrets.insert(
