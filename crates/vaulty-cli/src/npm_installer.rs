@@ -66,11 +66,24 @@ pub trait NpmRunner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemNpmRunner;
 
+fn resolve_npm_binary(enriched_path: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        resolve_executable("npm.cmd", enriched_path)
+            .or_else(|| resolve_executable("npm.exe", enriched_path))
+            .or_else(|| resolve_executable("npm", enriched_path))
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_executable("npm", enriched_path)
+    }
+}
+
 #[async_trait]
 impl NpmRunner for SystemNpmRunner {
     async fn install(&self, prefix_dir: &Path, package_spec: &str) -> anyhow::Result<()> {
         let enriched_path = build_enriched_path(std::env::var("PATH").ok().as_deref());
-        let npm_bin = resolve_executable("npm", &enriched_path).ok_or_else(|| {
+        let npm_bin = resolve_npm_binary(&enriched_path).ok_or_else(|| {
             anyhow::anyhow!(
                 "`npm` was not found in PATH. Install Node.js/npm or pass --npx to skip local installation."
             )

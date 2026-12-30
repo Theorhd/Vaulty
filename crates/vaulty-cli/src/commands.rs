@@ -4041,6 +4041,7 @@ mod tests {
             "vaulty",
             "add",
             "github",
+            "--npx",
             "--command",
             "npx",
             "--arg=-y",
