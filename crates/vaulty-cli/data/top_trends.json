@@ -1,0 +1,1316 @@
+[
+  {
+    "id": "filesystem",
+    "registry_name": "io.modelcontextprotocol/filesystem",
+    "name": "Filesystem",
+    "publisher": "Anthropic / MCP",
+    "category": "filesystem",
+    "description": "Read, write, search, and manage local files within explicitly allowed directories.",
+    "tags": ["files", "local", "official", "io"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 1,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-filesystem",
+      "args": ["."]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "playwright",
+    "registry_name": "com.microsoft/playwright-mcp",
+    "name": "Playwright",
+    "publisher": "Microsoft",
+    "category": "browser",
+    "description": "Browser automation via structured accessibility snapshots for reliable web navigation, testing, and scraping.",
+    "tags": ["browser", "automation", "testing", "web"],
+    "homepage": "https://github.com/microsoft/playwright-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 2,
+    "install": {
+      "type": "npm",
+      "package": "@playwright/mcp",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "context7",
+    "registry_name": "io.github.upstash/context7",
+    "name": "Context7 Docs",
+    "publisher": "Upstash",
+    "category": "docs",
+    "description": "Up-to-date, version-specific documentation and code examples for libraries and frameworks.",
+    "tags": ["docs", "documentation", "libraries", "coding"],
+    "homepage": "https://github.com/upstash/context7",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 3,
+    "install": {
+      "type": "npm",
+      "package": "@upstash/context7-mcp",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "github",
+    "registry_name": "io.github.github/github-mcp-server",
+    "name": "GitHub",
+    "publisher": "GitHub",
+    "category": "dev",
+    "description": "Manage repositories, pull requests, issues, code search, and GitHub Actions workflows.",
+    "tags": ["git", "prs", "issues", "official"],
+    "homepage": "https://github.com/github/github-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 4,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-github",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "description": "GitHub Personal Access Token (repo/read scope)",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "github_token"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "sequential-thinking",
+    "registry_name": "io.modelcontextprotocol/sequential-thinking",
+    "name": "Sequential Thinking",
+    "publisher": "Anthropic / MCP",
+    "category": "memory",
+    "description": "Dynamic and reflective problem-solving through structured step-by-step thought sequences.",
+    "tags": ["reasoning", "planning", "official"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 5,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-sequential-thinking",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "memory",
+    "registry_name": "io.modelcontextprotocol/memory",
+    "name": "Memory Graph",
+    "publisher": "Anthropic / MCP",
+    "category": "memory",
+    "description": "Persistent knowledge graph memory across conversations using local entities and relations.",
+    "tags": ["memory", "knowledge-graph", "official"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 6,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-memory",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "fetch",
+    "registry_name": "io.modelcontextprotocol/fetch",
+    "name": "Fetch",
+    "publisher": "Anthropic / MCP",
+    "category": "search",
+    "description": "Fetch web pages and convert HTML into clean Markdown for efficient LLM reading.",
+    "tags": ["web", "http", "markdown", "official"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 7,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["mcp-server-fetch"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "brave-search",
+    "registry_name": "io.modelcontextprotocol/brave-search",
+    "name": "Brave Search",
+    "publisher": "Brave",
+    "category": "search",
+    "description": "Fast web and local search backed by Brave's independent search index.",
+    "tags": ["search", "web", "local"],
+    "homepage": "https://github.com/brave/brave-search-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 8,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-brave-search",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "BRAVE_API_KEY",
+        "description": "Brave Search API key",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "brave_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "postgres",
+    "registry_name": "io.modelcontextprotocol/postgres",
+    "name": "PostgreSQL",
+    "publisher": "Anthropic / MCP",
+    "category": "database",
+    "description": "Inspect PostgreSQL schemas and run read-only SQL queries safely.",
+    "tags": ["sql", "database", "postgres"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/postgres",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 9,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-postgres",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "POSTGRES_CONNECTION_STRING",
+        "description": "PostgreSQL connection URI (postgresql://...)",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "postgres_url"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "supabase",
+    "registry_name": "com.supabase/mcp-server-supabase",
+    "name": "Supabase",
+    "publisher": "Supabase",
+    "category": "database",
+    "description": "Manage Supabase projects, Postgres schemas, Edge Functions, migrations, and logs.",
+    "tags": ["postgres", "baas", "migrations", "cloud"],
+    "homepage": "https://github.com/supabase-community/supabase-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 10,
+    "install": {
+      "type": "npm",
+      "package": "@supabase/mcp-server-supabase",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "SUPABASE_ACCESS_TOKEN",
+        "description": "Supabase personal access token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "supabase_token"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "notion",
+    "registry_name": "com.makenotion/notion-mcp-server",
+    "name": "Notion",
+    "publisher": "Notion",
+    "category": "productivity",
+    "description": "Search, read, create, and update Notion pages, databases, and comments.",
+    "tags": ["docs", "wiki", "notes", "official"],
+    "homepage": "https://github.com/makenotion/notion-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 11,
+    "install": {
+      "type": "npm",
+      "package": "@notionhq/notion-mcp-server",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "NOTION_TOKEN",
+        "description": "Notion internal integration token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "notion_token"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "linear",
+    "registry_name": "app.linear/mcp",
+    "name": "Linear",
+    "publisher": "Linear",
+    "category": "productivity",
+    "description": "Query and manage Linear issues, cycles, projects, and team workflows.",
+    "tags": ["issues", "roadmap", "project-management"],
+    "homepage": "https://linear.app/docs/mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 12,
+    "install": {
+      "type": "remote_http",
+      "url": "https://mcp.linear.app/mcp"
+    },
+    "env_vars": [],
+    "headers": [
+      {
+        "name": "Authorization",
+        "description": "Bearer token for Linear MCP (optional if OAuth is used)",
+        "required": false,
+        "is_secret": true,
+        "secret_key_hint": "linear_bearer"
+      }
+    ]
+  },
+  {
+    "id": "slack",
+    "registry_name": "io.modelcontextprotocol/slack",
+    "name": "Slack",
+    "publisher": "Slack / MCP",
+    "category": "productivity",
+    "description": "List channels, read thread history, react, and post messages inside Slack workspaces.",
+    "tags": ["chat", "team", "messaging"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/slack",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 13,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-slack",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "SLACK_BOT_TOKEN",
+        "description": "Slack Bot User OAuth Token (xoxb-...)",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "slack_bot_token"
+      },
+      {
+        "name": "SLACK_TEAM_ID",
+        "description": "Slack Workspace Team ID (T...)",
+        "required": true,
+        "is_secret": false,
+        "default_value": null,
+        "secret_key_hint": null
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "sentry",
+    "registry_name": "io.sentry/mcp-server",
+    "name": "Sentry",
+    "publisher": "Sentry",
+    "category": "cloud",
+    "description": "Investigate production errors, stack traces, releases, and performance issues in Sentry.",
+    "tags": ["observability", "errors", "debugging"],
+    "homepage": "https://github.com/getsentry/sentry-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 14,
+    "install": {
+      "type": "npm",
+      "package": "@sentry/mcp-server",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "SENTRY_AUTH_TOKEN",
+        "description": "Sentry API auth token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "sentry_token"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "cloudflare",
+    "registry_name": "com.cloudflare/mcp-server-cloudflare",
+    "name": "Cloudflare",
+    "publisher": "Cloudflare",
+    "category": "cloud",
+    "description": "Manage Cloudflare Workers, KV, R2, D1, DNS records, and observability logs.",
+    "tags": ["workers", "edge", "dns", "cloud"],
+    "homepage": "https://github.com/cloudflare/mcp-server-cloudflare",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 15,
+    "install": {
+      "type": "npm",
+      "package": "@cloudflare/mcp-server-cloudflare",
+      "args": ["run"]
+    },
+    "env_vars": [
+      {
+        "name": "CLOUDFLARE_API_TOKEN",
+        "description": "Cloudflare API token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "cloudflare_token"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "stripe",
+    "registry_name": "com.stripe/mcp",
+    "name": "Stripe",
+    "publisher": "Stripe",
+    "category": "cloud",
+    "description": "Inspect customers, products, prices, invoices, and payment intents via Stripe's API.",
+    "tags": ["payments", "billing", "fintech", "official"],
+    "homepage": "https://github.com/stripe/agent-toolkit",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 16,
+    "install": {
+      "type": "npm",
+      "package": "@stripe/mcp",
+      "args": ["--tools=all"]
+    },
+    "env_vars": [
+      {
+        "name": "STRIPE_SECRET_KEY",
+        "description": "Stripe restricted API key (rk_test_... / rk_live_...)",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "stripe_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "tavily",
+    "registry_name": "com.tavily/tavily-mcp",
+    "name": "Tavily Search",
+    "publisher": "Tavily",
+    "category": "search",
+    "description": "AI-optimized real-time web search and content extraction designed for agents.",
+    "tags": ["search", "research", "rag"],
+    "homepage": "https://github.com/tavily-ai/tavily-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 17,
+    "install": {
+      "type": "npm",
+      "package": "tavily-mcp",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "TAVILY_API_KEY",
+        "description": "Tavily API key",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "tavily_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "exa",
+    "registry_name": "ai.exa/exa-mcp-server",
+    "name": "Exa Search",
+    "publisher": "Exa",
+    "category": "search",
+    "description": "Neural web search, company research, and clean code/documentation discovery.",
+    "tags": ["search", "semantic", "research"],
+    "homepage": "https://github.com/exa-labs/exa-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 18,
+    "install": {
+      "type": "npm",
+      "package": "exa-mcp-server",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "EXA_API_KEY",
+        "description": "Exa API key",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "exa_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "puppeteer",
+    "registry_name": "io.modelcontextprotocol/puppeteer",
+    "name": "Puppeteer",
+    "publisher": "MCP Community",
+    "category": "browser",
+    "description": "Headless Chromium automation for screenshots, console inspection, and DOM interaction.",
+    "tags": ["browser", "chromium", "screenshots"],
+    "homepage": "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/puppeteer",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 19,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-puppeteer",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "firecrawl",
+    "registry_name": "dev.firecrawl/firecrawl-mcp",
+    "name": "Firecrawl",
+    "publisher": "Firecrawl",
+    "category": "browser",
+    "description": "Crawl, scrape, and convert entire websites into clean LLM-ready Markdown and structured JSON.",
+    "tags": ["scraping", "crawl", "markdown"],
+    "homepage": "https://github.com/mendableai/firecrawl-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 20,
+    "install": {
+      "type": "npm",
+      "package": "firecrawl-mcp",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "FIRECRAWL_API_KEY",
+        "description": "Firecrawl API key",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "firecrawl_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "git",
+    "registry_name": "io.modelcontextprotocol/git",
+    "name": "Git",
+    "publisher": "Anthropic / MCP",
+    "category": "dev",
+    "description": "Inspect local Git repositories: status, diffs, commits, branches, and logs.",
+    "tags": ["git", "vcs", "local", "official"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 21,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["mcp-server-git"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "sqlite",
+    "registry_name": "io.modelcontextprotocol/sqlite",
+    "name": "SQLite",
+    "publisher": "Anthropic / MCP",
+    "category": "database",
+    "description": "Interact with local SQLite databases, inspect schemas, and run analytical queries.",
+    "tags": ["sql", "sqlite", "local"],
+    "homepage": "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/sqlite",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 22,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["mcp-server-sqlite"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "redis",
+    "registry_name": "io.modelcontextprotocol/redis",
+    "name": "Redis",
+    "publisher": "Redis",
+    "category": "database",
+    "description": "Inspect keys, hashes, streams, and run commands against Redis instances.",
+    "tags": ["redis", "cache", "nosql"],
+    "homepage": "https://github.com/redis/mcp-redis",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 23,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-redis",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "REDIS_URL",
+        "description": "Redis connection URI (redis://...)",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "redis_url"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "figma",
+    "registry_name": "com.figma/figma-developer-mcp",
+    "name": "Figma Context",
+    "publisher": "Community / Figma",
+    "category": "design",
+    "description": "Give coding agents structured access to Figma files, layouts, tokens, and components.",
+    "tags": ["design", "ui", "tokens", "figma"],
+    "homepage": "https://github.com/GLips/Figma-Context-MCP",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 24,
+    "install": {
+      "type": "npm",
+      "package": "figma-developer-mcp",
+      "args": ["--stdio"]
+    },
+    "env_vars": [
+      {
+        "name": "FIGMA_API_KEY",
+        "description": "Figma personal access token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "figma_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "kubernetes",
+    "registry_name": "io.github.flux159/mcp-server-kubernetes",
+    "name": "Kubernetes",
+    "publisher": "Community",
+    "category": "cloud",
+    "description": "Inspect pods, deployments, logs, services, and Helm releases in Kubernetes clusters.",
+    "tags": ["k8s", "devops", "containers"],
+    "homepage": "https://github.com/Flux159/mcp-server-kubernetes",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 25,
+    "install": {
+      "type": "npm",
+      "package": "mcp-server-kubernetes",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "time",
+    "registry_name": "io.modelcontextprotocol/time",
+    "name": "Time & Timezones",
+    "publisher": "Anthropic / MCP",
+    "category": "other",
+    "description": "Current time lookup and accurate IANA timezone conversions.",
+    "tags": ["time", "timezone", "utility", "official"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 26,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["mcp-server-time"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "everything",
+    "registry_name": "io.modelcontextprotocol/everything",
+    "name": "MCP Everything (Reference)",
+    "publisher": "Anthropic / MCP",
+    "category": "dev",
+    "description": "Official reference server exercising tools, prompts, resources, logging, and sampling.",
+    "tags": ["testing", "reference", "official"],
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/everything",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 27,
+    "install": {
+      "type": "npm",
+      "package": "@modelcontextprotocol/server-everything",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "chrome-devtools",
+    "registry_name": "com.google/chrome-devtools-mcp",
+    "name": "Chrome DevTools",
+    "publisher": "Google",
+    "category": "browser",
+    "description": "Inspect live Chrome tabs, network traffic, console logs, DOM, and Core Web Vitals.",
+    "tags": ["chrome", "devtools", "debugging", "performance"],
+    "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 28,
+    "install": {
+      "type": "npm",
+      "package": "chrome-devtools-mcp",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "vercel",
+    "registry_name": "com.vercel/mcp",
+    "name": "Vercel",
+    "publisher": "Vercel",
+    "category": "cloud",
+    "description": "Official remote MCP for Vercel projects, deployments, build logs, domains, and runtime diagnostics.",
+    "tags": ["hosting", "nextjs", "deployments", "official"],
+    "homepage": "https://vercel.com/docs/mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 29,
+    "install": {
+      "type": "remote_http",
+      "url": "https://mcp.vercel.com/mcp"
+    },
+    "env_vars": [],
+    "headers": [
+      {
+        "name": "Authorization",
+        "description": "Vercel Bearer token (optional if OAuth is used)",
+        "required": false,
+        "is_secret": true,
+        "secret_key_hint": "vercel_token"
+      }
+    ]
+  },
+  {
+    "id": "neon",
+    "registry_name": "tech.neon/mcp",
+    "name": "Neon Postgres",
+    "publisher": "Neon",
+    "category": "database",
+    "description": "Manage serverless Neon PostgreSQL branches, schemas, SQL queries, and migrations.",
+    "tags": ["postgres", "serverless", "database", "official"],
+    "homepage": "https://neon.tech/docs/ai/neon-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 30,
+    "install": {
+      "type": "npm",
+      "package": "@neondatabase/mcp-server-neon",
+      "args": ["start"]
+    },
+    "env_vars": [
+      {
+        "name": "NEON_API_KEY",
+        "description": "Neon API key",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "neon_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "mongodb",
+    "registry_name": "com.mongodb/mongodb-mcp-server",
+    "name": "MongoDB",
+    "publisher": "MongoDB",
+    "category": "database",
+    "description": "Official MongoDB MCP server for Atlas clusters, collections, aggregation pipelines, and schema inspection.",
+    "tags": ["nosql", "mongodb", "atlas", "official"],
+    "homepage": "https://github.com/mongodb-js/mongodb-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 31,
+    "install": {
+      "type": "npm",
+      "package": "@mongodb-js/mongodb-mcp-server",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "MDB_MCP_CONNECTION_STRING",
+        "description": "MongoDB connection string (mongodb+srv://...)",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "mongodb_uri"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "prisma",
+    "registry_name": "io.prisma/mcp",
+    "name": "Prisma",
+    "publisher": "Prisma",
+    "category": "database",
+    "description": "Official remote MCP for Prisma Postgres databases, schema management, and migrations.",
+    "tags": ["orm", "postgres", "migrations", "official"],
+    "homepage": "https://www.prisma.io/docs",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 32,
+    "install": {
+      "type": "remote_http",
+      "url": "https://mcp.prisma.io/mcp"
+    },
+    "env_vars": [],
+    "headers": [
+      {
+        "name": "Authorization",
+        "description": "Prisma API Bearer token (optional if OAuth is used)",
+        "required": false,
+        "is_secret": true,
+        "secret_key_hint": "prisma_token"
+      }
+    ]
+  },
+  {
+    "id": "azure",
+    "registry_name": "com.microsoft/azure",
+    "name": "Microsoft Azure",
+    "publisher": "Microsoft",
+    "category": "cloud",
+    "description": "Official Azure MCP server to inspect and manage Azure resources, storage, Cosmos DB, and Monitor logs.",
+    "tags": ["azure", "cloud", "microsoft", "official"],
+    "homepage": "https://github.com/Azure/azure-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 33,
+    "install": {
+      "type": "npm",
+      "package": "@azure/mcp",
+      "args": ["server", "start"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "gitlab",
+    "registry_name": "io.github.zereight/mcp-gitlab",
+    "name": "GitLab",
+    "publisher": "Community",
+    "category": "dev",
+    "description": "Manage GitLab repositories, merge requests, issues, diffs, and CI/CD pipelines.",
+    "tags": ["git", "gitlab", "ci-cd", "devops"],
+    "homepage": "https://github.com/zereight/gitlab-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 34,
+    "install": {
+      "type": "npm",
+      "package": "@zereight/mcp-gitlab",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "GITLAB_PERSONAL_ACCESS_TOKEN",
+        "description": "GitLab Personal Access Token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "gitlab_token"
+      },
+      {
+        "name": "GITLAB_API_URL",
+        "description": "GitLab API URL (defaults to gitlab.com)",
+        "required": false,
+        "is_secret": false,
+        "default_value": "https://gitlab.com/api/v4",
+        "secret_key_hint": null
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "datadog",
+    "registry_name": "com.datadoghq/mcp",
+    "name": "Datadog",
+    "publisher": "Datadog",
+    "category": "cloud",
+    "description": "Official remote Datadog MCP server for querying logs, metrics, APM traces, and active incidents.",
+    "tags": ["observability", "apm", "logs", "official"],
+    "homepage": "https://docs.datadoghq.com",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 35,
+    "install": {
+      "type": "remote_http",
+      "url": "https://mcp.datadoghq.com/v1/mcp"
+    },
+    "env_vars": [],
+    "headers": [
+      {
+        "name": "DD_API_KEY",
+        "description": "Datadog API key (optional if OAuth is used)",
+        "required": false,
+        "is_secret": true,
+        "secret_key_hint": "datadog_api_key"
+      }
+    ]
+  },
+  {
+    "id": "grafana",
+    "registry_name": "com.grafana/mcp-grafana",
+    "name": "Grafana",
+    "publisher": "Grafana",
+    "category": "cloud",
+    "description": "Query dashboards, Prometheus metrics, Loki logs, and alerts in Grafana instances.",
+    "tags": ["monitoring", "prometheus", "loki", "devops"],
+    "homepage": "https://github.com/grafana/mcp-grafana",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 36,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["mcp-grafana"]
+    },
+    "env_vars": [
+      {
+        "name": "GRAFANA_URL",
+        "description": "Grafana instance URL",
+        "required": true,
+        "is_secret": false,
+        "default_value": null,
+        "secret_key_hint": null
+      },
+      {
+        "name": "GRAFANA_API_KEY",
+        "description": "Grafana service account token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "grafana_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "atlassian",
+    "registry_name": "com.atlassian/mcp-atlassian",
+    "name": "Atlassian (Jira & Confluence)",
+    "publisher": "Community / Atlassian",
+    "category": "productivity",
+    "description": "Search, create, and update Jira issues and Confluence wiki pages from your coding agent.",
+    "tags": ["jira", "confluence", "tickets", "wiki"],
+    "homepage": "https://github.com/sooperset/mcp-atlassian",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 37,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["mcp-atlassian"]
+    },
+    "env_vars": [
+      {
+        "name": "JIRA_URL",
+        "description": "Jira base URL (https://your-org.atlassian.net)",
+        "required": true,
+        "is_secret": false,
+        "default_value": null,
+        "secret_key_hint": null
+      },
+      {
+        "name": "JIRA_API_TOKEN",
+        "description": "Atlassian API token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "atlassian_api_token"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "desktop-commander",
+    "registry_name": "io.github.wonderwhy-er/desktop-commander",
+    "name": "Desktop Commander",
+    "publisher": "wonderwhy-er",
+    "category": "filesystem",
+    "description": "Terminal execution, long-running process management, diff editing, and local filesystem automation.",
+    "tags": ["terminal", "shell", "files", "popular"],
+    "homepage": "https://desktopcommander.app",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 38,
+    "install": {
+      "type": "npm",
+      "package": "@wonderwhy-er/desktop-commander",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "deepwiki",
+    "registry_name": "com.deepwiki/mcp",
+    "name": "DeepWiki",
+    "publisher": "Devin / DeepWiki",
+    "category": "docs",
+    "description": "Free remote MCP server to explore architecture docs and ask questions about any public GitHub repo.",
+    "tags": ["github", "docs", "architecture", "remote"],
+    "homepage": "https://deepwiki.com",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 39,
+    "install": {
+      "type": "remote_http",
+      "url": "https://mcp.deepwiki.com/mcp"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "21st-magic",
+    "registry_name": "dev.21st/magic",
+    "name": "21st.dev Magic UI",
+    "publisher": "21st.dev",
+    "category": "design",
+    "description": "Generate modern React/Tailwind UI components and design inspiration directly in your editor.",
+    "tags": ["ui", "react", "tailwind", "components"],
+    "homepage": "https://21st.dev/magic",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 40,
+    "install": {
+      "type": "npm",
+      "package": "@21st-dev/magic",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "API_KEY",
+        "description": "21st.dev Magic API key",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "magic_21st_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "posthog",
+    "registry_name": "com.posthog/mcp",
+    "name": "PostHog",
+    "publisher": "PostHog",
+    "category": "cloud",
+    "description": "Official remote MCP for product analytics, feature flags, errors, surveys, and HogQL queries.",
+    "tags": ["analytics", "flags", "observability", "official"],
+    "homepage": "https://posthog.com/docs/model-context-protocol",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 41,
+    "install": {
+      "type": "remote_http",
+      "url": "https://mcp.posthog.com/mcp"
+    },
+    "env_vars": [],
+    "headers": [
+      {
+        "name": "Authorization",
+        "description": "PostHog Personal API Key (optional if OAuth is used)",
+        "required": false,
+        "is_secret": true,
+        "secret_key_hint": "posthog_api_key"
+      }
+    ]
+  },
+  {
+    "id": "resend",
+    "registry_name": "com.resend/resend-mcp",
+    "name": "Resend Email",
+    "publisher": "Resend",
+    "category": "productivity",
+    "description": "Send transactional emails, manage audiences, templates, and domains with Resend.",
+    "tags": ["email", "transactional", "notifications", "official"],
+    "homepage": "https://resend.com/docs",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 42,
+    "install": {
+      "type": "npm",
+      "package": "resend-mcp",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "RESEND_API_KEY",
+        "description": "Resend API key (re_...)",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "resend_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "obsidian",
+    "registry_name": "community/obsidian-mcp",
+    "name": "Obsidian",
+    "publisher": "Community",
+    "category": "memory",
+    "description": "Search, read, create, and organize notes and backlinks inside local Obsidian vaults.",
+    "tags": ["notes", "pkm", "markdown", "knowledge"],
+    "homepage": "https://github.com/StevenStavrakis/obsidian-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 43,
+    "install": {
+      "type": "npm",
+      "package": "obsidian-mcp",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "blender",
+    "registry_name": "io.github.ahujasid/blender-mcp",
+    "name": "Blender 3D",
+    "publisher": "ahujasid",
+    "category": "design",
+    "description": "Control Blender for 3D scene creation, modeling, materials, and rendering via AI prompts.",
+    "tags": ["3d", "blender", "modeling", "creative"],
+    "homepage": "https://github.com/ahujasid/blender-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 44,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["mcp-for-blender"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "markitdown",
+    "registry_name": "com.microsoft/markitdown-mcp",
+    "name": "MarkItDown",
+    "publisher": "Microsoft",
+    "category": "docs",
+    "description": "Convert PDFs, Word, Excel, PowerPoint, HTML, and audio files into clean LLM-ready Markdown.",
+    "tags": ["pdf", "office", "markdown", "official"],
+    "homepage": "https://github.com/microsoft/markitdown",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 45,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["markitdown-mcp"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "duckduckgo",
+    "registry_name": "community/duckduckgo-mcp-server",
+    "name": "DuckDuckGo Search",
+    "publisher": "Community",
+    "category": "search",
+    "description": "Free web search without API keys using DuckDuckGo, plus clean webpage text fetching.",
+    "tags": ["search", "free", "no-key", "web"],
+    "homepage": "https://www.npmjs.com/package/duckduckgo-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 46,
+    "install": {
+      "type": "npm",
+      "package": "duckduckgo-mcp-server",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "airtable",
+    "registry_name": "community/airtable-mcp-server",
+    "name": "Airtable",
+    "publisher": "Community",
+    "category": "productivity",
+    "description": "Read schemas, query, create, and update records across Airtable bases and tables.",
+    "tags": ["spreadsheet", "database", "no-code"],
+    "homepage": "https://github.com/domdomegg/airtable-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 47,
+    "install": {
+      "type": "npm",
+      "package": "airtable-mcp-server",
+      "args": []
+    },
+    "env_vars": [
+      {
+        "name": "AIRTABLE_API_KEY",
+        "description": "Airtable Personal Access Token",
+        "required": true,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "airtable_api_key"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "docker",
+    "registry_name": "community/docker-mcp-server",
+    "name": "Docker",
+    "publisher": "Community",
+    "category": "cloud",
+    "description": "Inspect containers, images, volumes, networks, and tail logs directly from your agent.",
+    "tags": ["containers", "devops", "docker"],
+    "homepage": "https://pypi.org/project/docker-mcp-server/",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 48,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": ["docker-mcp-server"]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "youtube-transcript",
+    "registry_name": "io.github.kimtaeyoon83/mcp-server-youtube-transcript",
+    "name": "YouTube Transcript",
+    "publisher": "Community",
+    "category": "search",
+    "description": "Fetch full timestamped transcripts from YouTube videos for summarization and research.",
+    "tags": ["youtube", "video", "transcript", "no-key"],
+    "homepage": "https://github.com/kimtaeyoon83/mcp-server-youtube-transcript",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 49,
+    "install": {
+      "type": "npm",
+      "package": "@kimtaeyoon83/mcp-server-youtube-transcript",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "tokendiet",
+    "registry_name": "io.github.theorhd/tokendiet-mcp",
+    "name": "TokenDiet",
+    "publisher": "theorhd",
+    "category": "dev",
+    "description": "Token-efficient MCP server for codebase architecture exploration. Save 70-95% tokens when an AI agent explores a project.",
+    "tags": ["architecture", "code-exploration", "token-savings", "ast", "no-key"],
+    "homepage": "https://github.com/Theorhd/TokenDiet-MCP#readme",
+    "version": "0.6.1",
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 50,
+    "install": {
+      "type": "npm",
+      "package": "tokendiet-mcp",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  }
+]

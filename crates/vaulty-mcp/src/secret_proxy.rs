@@ -1867,6 +1867,16 @@ mod tests {
         ) -> Result<Zeroizing<[u8; 32]>, vaulty_vault::VaultError> {
             self.inner.get_or_create_oauth_signing_seed()
         }
+        fn get_asset_master_key(
+            &self,
+        ) -> Result<Option<Zeroizing<[u8; 32]>>, vaulty_vault::VaultError> {
+            self.inner.get_asset_master_key()
+        }
+        fn get_or_create_asset_master_key(
+            &self,
+        ) -> Result<Zeroizing<[u8; 32]>, vaulty_vault::VaultError> {
+            self.inner.get_or_create_asset_master_key()
+        }
     }
 
     #[tokio::test]

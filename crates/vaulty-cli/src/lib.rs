@@ -1,8 +1,11 @@
+pub mod asset_commands;
 pub mod bridge;
 pub mod cli;
 pub mod commands;
 pub mod daemon;
 pub mod doctor;
+pub mod hub_catalog;
 pub mod ipc_transport;
 pub mod notify;
+pub mod npm_installer;
 pub mod tui;

@@ -19,13 +19,14 @@ use vaulty_vault::FileVaultStore;
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_vaulty");
 const TEST_VAULT_PASSPHRASE: &str = "e2e-cli-isolated-passphrase-2026";
-const EXPECTED_DOCTOR_CHECKS: [&str; 6] = [
+const EXPECTED_DOCTOR_CHECKS: [&str; 7] = [
     "Vault & Keyring",
     "Config (config.toml)",
     "Daemon & IPC",
     "Local Clients",
     "Upstream Dependencies",
     "Remote & Tunnel",
+    "Assets & Skills",
 ];
 
 fn test_user_for(vaulty_home: &Path) -> String {
@@ -339,7 +340,7 @@ fn cli_doctor_json_reports_all_six_checks_and_exits_one_on_broken_config() {
     let ok_report: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
     assert_eq!(ok_report["healthy"], true);
     let ok_checks = ok_report["checks"].as_array().unwrap();
-    assert_eq!(ok_checks.len(), 6);
+    assert_eq!(ok_checks.len(), 7);
     let names: Vec<&str> = ok_checks
         .iter()
         .filter_map(|c| c["name"].as_str())
@@ -357,7 +358,7 @@ fn cli_doctor_json_reports_all_six_checks_and_exits_one_on_broken_config() {
     let bad_report: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
     assert_eq!(bad_report["healthy"], false);
     let bad_checks = bad_report["checks"].as_array().unwrap();
-    assert_eq!(bad_checks.len(), 6);
+    assert_eq!(bad_checks.len(), 7);
     let cfg_check = bad_checks
         .iter()
         .find(|c| c["name"] == "Config (config.toml)")

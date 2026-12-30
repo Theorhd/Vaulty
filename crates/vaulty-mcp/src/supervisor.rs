@@ -1574,6 +1574,7 @@ mod tests {
             headers: BTreeMap::new(),
             lifecycle,
             idle_timeout_secs,
+            managed_npm: None,
         }
     }
 

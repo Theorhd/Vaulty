@@ -113,8 +113,10 @@ impl VaultyPaths {
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
         for dir in [
             &self.config_dir,
+            &self.assets_dir(),
             &self.backups_dir(),
             &self.state_dir,
+            &self.mcp_packages_dir(),
             &self.logs_dir(),
         ] {
             create_dir_secure(dir)?;
@@ -133,13 +135,38 @@ impl VaultyPaths {
     }
 
     #[must_use]
+    pub fn assets_dir(&self) -> PathBuf {
+        self.config_dir.join("assets")
+    }
+
+    #[must_use]
+    pub fn asset_blob_file(&self, asset_id: &str) -> PathBuf {
+        self.assets_dir().join(format!("{asset_id}.vasset"))
+    }
+
+    #[must_use]
     pub fn backups_dir(&self) -> PathBuf {
         self.config_dir.join("backups")
     }
 
     #[must_use]
+    pub fn asset_backups_dir(&self) -> PathBuf {
+        self.backups_dir().join("assets")
+    }
+
+    #[must_use]
     pub fn state_file(&self) -> PathBuf {
         self.state_dir.join("state.json")
+    }
+
+    #[must_use]
+    pub fn assets_state_file(&self) -> PathBuf {
+        self.state_dir.join("assets-state.json")
+    }
+
+    #[must_use]
+    pub fn hub_cache_file(&self) -> PathBuf {
+        self.state_dir.join("hub-cache.json")
     }
 
     #[must_use]
@@ -150,6 +177,16 @@ impl VaultyPaths {
     #[must_use]
     pub fn logs_dir(&self) -> PathBuf {
         self.state_dir.join("logs")
+    }
+
+    #[must_use]
+    pub fn mcp_packages_dir(&self) -> PathBuf {
+        self.state_dir.join("mcp-packages")
+    }
+
+    #[must_use]
+    pub fn mcp_package_dir(&self, server_name: &str) -> PathBuf {
+        self.mcp_packages_dir().join(server_name)
     }
 
     #[must_use]
@@ -369,7 +406,12 @@ mod tests {
         paths.ensure_dirs().unwrap();
         assert!(paths.config_dir.is_dir());
         assert!(paths.backups_dir().is_dir());
+        assert!(paths.mcp_packages_dir().is_dir());
         assert!(paths.logs_dir().is_dir());
+        assert_eq!(
+            paths.mcp_package_dir("github"),
+            paths.state_dir.join("mcp-packages").join("github")
+        );
 
         let target = paths.config_file();
         write_atomic_secure(&target, b"version = 1\n").unwrap();

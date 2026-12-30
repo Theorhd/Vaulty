@@ -1548,6 +1548,18 @@ pub async fn handle_control_request(state: &DaemonState, request: IpcRequest) ->
                 }
             }
         }
+        req @ (IpcRequest::ListAssets { .. }
+        | IpcRequest::ShowAsset { .. }
+        | IpcRequest::AssetStatus { .. }
+        | IpcRequest::AddAsset { .. }
+        | IpcRequest::ImportAssets { .. }
+        | IpcRequest::SyncAssets { .. }
+        | IpcRequest::PullAsset { .. }
+        | IpcRequest::UninstallAsset { .. }
+        | IpcRequest::RemoveAsset { .. }
+        | IpcRequest::ToggleAsset { .. }) => {
+            crate::asset_commands::handle_asset_control_request(state, req).await
+        }
         IpcRequest::SubscribeEvents | IpcRequest::Shutdown => IpcResponse::error(
             "invalid_request",
             "streaming or shutdown control requests must be handled at connection level",
@@ -2194,6 +2206,7 @@ mod tests {
                 headers: std::collections::BTreeMap::new(),
                 lifecycle: LifecycleMode::Shared,
                 idle_timeout_secs: 300,
+                managed_npm: None,
             },
         );
         cfg.save_to(&paths.config_file()).unwrap();
@@ -2607,6 +2620,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 lifecycle: LifecycleMode::Shared,
                 idle_timeout_secs: 0,
+                managed_npm: None,
             },
         );
         cfg.profiles.get_mut("default").unwrap().servers = vec!["echo".into()];
@@ -2886,6 +2900,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 lifecycle: LifecycleMode::Shared,
                 idle_timeout_secs: 0,
+                managed_npm: None,
             },
         );
         cfg.profiles.get_mut("default").unwrap().servers = vec!["echo".into()];
@@ -3480,6 +3495,7 @@ mod tests {
                 headers,
                 lifecycle: LifecycleMode::Shared,
                 idle_timeout_secs: 300,
+                managed_npm: None,
             },
         );
         cfg.profiles.get_mut("default").unwrap().servers = vec!["infra_srv".into()];

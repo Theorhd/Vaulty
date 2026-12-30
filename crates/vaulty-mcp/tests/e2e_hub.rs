@@ -271,6 +271,7 @@ fn http_server_config(url: String) -> ServerConfig {
         headers: BTreeMap::new(),
         lifecycle: LifecycleMode::Shared,
         idle_timeout_secs: 300,
+        managed_npm: None,
     }
 }
 
@@ -327,6 +328,7 @@ async fn e2e_blind_injection_with_real_http_mcp_server_and_dlp_redaction() {
         servers: vec!["browser".to_string()],
         expose_user_secrets: true,
         tools: BTreeMap::new(),
+        assets: Vec::new(),
     };
     cloud_safe.tools.insert(
         "browser".to_string(),

@@ -6,13 +6,20 @@ use ratatui::widgets::{
     Tabs, Wrap,
 };
 use ratatui::Frame;
+use vaulty_assets::DriftStatus;
+use vaulty_core::config::TransportKind;
 use vaulty_core::ipc::{ApprovalRequestDto, ServerRuntimeState};
 
+use crate::doctor::CheckStatus;
+use crate::npm_installer::is_npx_command;
+
 use super::app::{
-    ActiveModal, AddSecretField, AddSecretModal, AppState, PairingModal, TuiTab, UnlockModal,
+    help_lines_for, ActiveModal, AppState, ClientsFocus, PairingModal, TuiTab, UnlockModal,
 };
+use super::forms::{AssetInspectModal, ConfirmModal, FormModal, HelpModal, SelectModal};
 
 const BORDER_STYLE: Style = Style::new().fg(Color::DarkGray);
+const FOCUSED_BORDER_STYLE: Style = Style::new().fg(Color::Cyan);
 const HEADER_STYLE: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
 const SELECTED_STYLE: Style = Style::new()
     .add_modifier(Modifier::REVERSED)
@@ -47,12 +54,15 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) {
     render_body(frame, app, chunks[1]);
     render_footer(frame, app, chunks[2]);
 
-    // Render non-critical modal if open.
     if let Some(ref modal) = app.modal {
         match modal {
-            ActiveModal::AddSecret(m) => render_add_secret_modal(frame, m, area),
+            ActiveModal::Form(m) => render_form_modal(frame, m, area),
+            ActiveModal::Confirm(m) => render_confirm_modal(frame, m, area),
+            ActiveModal::Select(m) => render_select_modal(frame, m, area),
             ActiveModal::Unlock(m) => render_unlock_modal(frame, m, area),
             ActiveModal::Pairing(m) => render_pairing_modal(frame, m, app.now_unix, area),
+            ActiveModal::AssetInspect(m) => render_asset_inspect_modal(frame, m, area),
+            ActiveModal::Help(m) => render_help_modal(frame, m, app.active_tab, area),
         }
     }
 
@@ -63,10 +73,17 @@ pub fn render(frame: &mut Frame<'_>, app: &AppState) {
 }
 
 fn render_header(frame: &mut Frame<'_>, app: &AppState, area: Rect, bordered: bool) {
+    let compact = area.width < 78;
     let titles: Vec<Line<'_>> = TuiTab::ALL
         .iter()
         .enumerate()
-        .map(|(idx, tab)| Line::from(format!(" {} {} ", idx + 1, tab.label())))
+        .map(|(idx, tab)| {
+            if compact {
+                Line::from(format!("{} ", idx + 1))
+            } else {
+                Line::from(format!(" {} {} ", idx + 1, tab.label()))
+            }
+        })
         .collect();
 
     let status_tag = if app.connected {
@@ -106,6 +123,7 @@ fn render_header(frame: &mut Frame<'_>, app: &AppState, area: Rect, bordered: bo
                 ),
                 Span::raw(" "),
                 status_tag,
+                Span::styled("  [?] Help ", Style::default().fg(Color::DarkGray)),
             ]));
         tabs = tabs.block(block);
     }
@@ -119,73 +137,344 @@ fn render_body(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         TuiTab::Clients => render_clients_tab(frame, app, area),
         TuiTab::Secrets => render_secrets_tab(frame, app, area),
         TuiTab::Profiles => render_profiles_tab(frame, app, area),
+        TuiTab::Assets => render_assets_tab(frame, app, area),
         TuiTab::Logs => render_logs_tab(frame, app, area),
+        TuiTab::System => render_system_tab(frame, app, area),
+        TuiTab::Hub => render_hub_tab(frame, app, area),
+    }
+}
+
+fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(4)])
+        .split(area);
+
+    let cat_label = app
+        .hub_category
+        .map(crate::hub_catalog::HubCategory::label)
+        .unwrap_or("All");
+    let trend_label = if app.hub_featured_only {
+        "Top Trends"
+    } else {
+        "All"
+    };
+    let refresh_label = if app.hub_refreshing {
+        " | syncing..."
+    } else {
+        ""
+    };
+    let search_display = if app.hub_search_active {
+        format!("{}_", app.hub_search)
+    } else if app.hub_search.is_empty() {
+        "(press / to search)".to_string()
+    } else {
+        app.hub_search.clone()
+    };
+    let filter_line = Line::from(vec![
+        Span::styled(" Search: ", HEADER_STYLE),
+        Span::styled(
+            search_display,
+            if app.hub_search_active {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default().fg(Color::Reset)
+            },
+        ),
+        Span::raw(format!(
+            "   |   Category: {cat_label}   |   View: {trend_label}{refresh_label}"
+        )),
+    ]);
+    let filter_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if app.hub_search_active {
+            FOCUSED_BORDER_STYLE
+        } else {
+            BORDER_STYLE
+        })
+        .title(" MCP Hub & Top Trends ");
+    frame.render_widget(Paragraph::new(filter_line).block(filter_block), outer[0]);
+
+    let direction = if area.width < 74 {
+        Direction::Vertical
+    } else {
+        Direction::Horizontal
+    };
+    let panes = Layout::default()
+        .direction(direction)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(outer[1]);
+
+    let filtered = app.filtered_hub_entries();
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(BORDER_STYLE)
+        .title(format!(" Catalog ({}) ", filtered.len()));
+
+    if filtered.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No matching MCP servers. Press [/] to change search, [c] category, or [r] to refresh registry.")
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: true })
+                .block(list_block),
+            panes[0],
+        );
+    } else {
+        let header = Row::new(["", "Name", "Category", "Mode", "Status"])
+            .style(HEADER_STYLE)
+            .height(1);
+        let rows: Vec<Row<'_>> = filtered
+            .iter()
+            .map(|entry| {
+                let star = if entry.featured { "★" } else { " " };
+                let installed = app.config.servers.contains_key(&entry.id);
+                let (status_label, status_color) = if installed {
+                    ("INSTALLED", Color::Green)
+                } else if entry.has_required_inputs() {
+                    ("KEYS REQ", Color::Yellow)
+                } else {
+                    ("1-CLICK", Color::Cyan)
+                };
+                Row::new([
+                    Cell::from(Span::styled(star, Style::default().fg(Color::Yellow))),
+                    Cell::from(truncate_chars(&entry.name, 22)),
+                    Cell::from(entry.category.label()),
+                    Cell::from(entry.install.mode_label()),
+                    Cell::from(Span::styled(
+                        status_label,
+                        Style::default().fg(status_color),
+                    )),
+                ])
+            })
+            .collect();
+
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(2),
+                Constraint::Percentage(38),
+                Constraint::Length(12),
+                Constraint::Length(6),
+                Constraint::Length(10),
+            ],
+        )
+        .header(header)
+        .block(list_block)
+        .row_highlight_style(SELECTED_STYLE)
+        .highlight_symbol("> ");
+
+        let mut state = TableState::default()
+            .with_selected(Some(app.selected_hub.min(filtered.len().saturating_sub(1))));
+        frame.render_stateful_widget(table, panes[0], &mut state);
+    }
+
+    let detail_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(BORDER_STYLE)
+        .title(" Details & 1-Click Install ");
+
+    if let Some(entry) = filtered.get(app.selected_hub.min(filtered.len().saturating_sub(1))) {
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(&entry.name, HEADER_STYLE),
+                Span::raw(format!("  ({})", entry.id)),
+            ]),
+            Line::from(vec![
+                Span::styled("Category: ", HEADER_STYLE),
+                Span::raw(entry.category.label()),
+                Span::raw("  |  "),
+                Span::styled("Source: ", HEADER_STYLE),
+                Span::raw(entry.source.label()),
+            ]),
+            Line::from(vec![
+                Span::styled("Author:   ", HEADER_STYLE),
+                Span::raw(if entry.publisher.is_empty() {
+                    "-"
+                } else {
+                    entry.publisher.as_str()
+                }),
+            ]),
+        ];
+        if let Some(ref ver) = entry.version {
+            lines.push(Line::from(vec![
+                Span::styled("Version:  ", HEADER_STYLE),
+                Span::raw(ver.as_str()),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(entry.description.as_str()));
+        lines.push(Line::from(""));
+
+        let spec_summary = match &entry.install {
+            crate::hub_catalog::HubInstallSpec::Npm { package, args } => {
+                if args.is_empty() {
+                    format!("npm: {package} (local install)")
+                } else {
+                    format!("npm: {package} {}", args.join(" "))
+                }
+            }
+            crate::hub_catalog::HubInstallSpec::Command { command, args } => {
+                format!("{command} {}", args.join(" "))
+            }
+            crate::hub_catalog::HubInstallSpec::RemoteHttp { url } => format!("http: {url}"),
+            crate::hub_catalog::HubInstallSpec::RemoteSse { url } => format!("sse: {url}"),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Install:  ", HEADER_STYLE),
+            Span::raw(spec_summary),
+        ]));
+
+        if !entry.env_vars.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Env vars:", HEADER_STYLE)));
+            for v in &entry.env_vars {
+                let tag = match (v.required, v.is_secret) {
+                    (true, true) => "[req, secret]",
+                    (true, false) => "[req]",
+                    (false, true) => "[opt, secret]",
+                    (false, false) => "[opt]",
+                };
+                lines.push(Line::from(format!("  {} {}", v.name, tag)));
+            }
+        }
+        if !entry.headers.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled("Headers:", HEADER_STYLE)));
+            for h in &entry.headers {
+                let tag = if h.is_secret { "[secret]" } else { "[header]" };
+                lines.push(Line::from(format!("  {} {}", h.name, tag)));
+            }
+        }
+        if !entry.tags.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Tags: ", HEADER_STYLE),
+                Span::raw(entry.tags.join(", ")),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if entry.has_inputs() {
+                "[Enter/i] Configure & Install (secrets stored encrypted)"
+            } else {
+                "[Enter/i] 1-Click Install (local npm by default)"
+            },
+            Style::default().fg(Color::Green),
+        )));
+
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(detail_block)
+                .wrap(Wrap { trim: true }),
+            panes[1],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new("Select an MCP server to view details.")
+                .style(Style::default().fg(Color::DarkGray))
+                .block(detail_block),
+            panes[1],
+        );
     }
 }
 
 fn render_servers_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
+    let names = app.server_names();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(BORDER_STYLE)
-        .title(" MCP Servers ");
+        .title(format!(" MCP Servers ({}) ", names.len()));
 
-    if app.servers.is_empty() {
-        let msg = if app.connected {
-            "No MCP servers configured. Add one with `vaulty add` or `vaulty import`."
-        } else {
-            "Daemon is offline. Start it with `vaulty up` (retrying automatically...)."
-        };
+    if names.is_empty() {
+        let msg = "No MCP servers configured. Press [a] to add a server or [i] to import from local clients.";
         let empty = Paragraph::new(msg).block(block).wrap(Wrap { trim: true });
         frame.render_widget(empty, area);
         return;
     }
 
-    let compact = area.width < 65;
+    let compact = area.width < 72;
     let header = if compact {
         Row::new(vec!["Name", "State", "On"])
             .style(HEADER_STYLE)
             .height(1)
     } else {
         Row::new(vec![
-            "Name", "State", "Enabled", "Tools", "Latency", "Error",
+            "Name", "State", "On", "Mode", "Tools", "Latency", "Info",
         ])
         .style(HEADER_STYLE)
         .height(1)
     };
 
-    let rows: Vec<Row<'_>> = app
-        .servers
+    let rows: Vec<Row<'_>> = names
         .iter()
-        .map(|srv| {
-            let (state_text, state_style) = match srv.state {
-                ServerRuntimeState::Ready => ("READY", Style::default().fg(Color::Green)),
-                ServerRuntimeState::Starting => ("STARTING", Style::default().fg(Color::Yellow)),
-                ServerRuntimeState::Degraded => ("DEGRADED", Style::default().fg(Color::Yellow)),
-                ServerRuntimeState::Failed => ("FAILED", Style::default().fg(Color::Red)),
-                ServerRuntimeState::Stopping => ("STOPPING", Style::default().fg(Color::DarkGray)),
-                ServerRuntimeState::Stopped => ("STOPPED", Style::default().fg(Color::DarkGray)),
+        .map(|name| {
+            let cfg = app.config.servers.get(name);
+            let status = app.server_status(name);
+            let enabled = cfg
+                .map(|c| c.enabled)
+                .or_else(|| status.map(|s| s.enabled))
+                .unwrap_or(false);
+            let (state_text, state_style) = match status.map(|s| s.state) {
+                Some(ServerRuntimeState::Ready) => ("READY", Style::default().fg(Color::Green)),
+                Some(ServerRuntimeState::Starting) => {
+                    ("STARTING", Style::default().fg(Color::Yellow))
+                }
+                Some(ServerRuntimeState::Degraded) => {
+                    ("DEGRADED", Style::default().fg(Color::Yellow))
+                }
+                Some(ServerRuntimeState::Failed) => ("FAILED", Style::default().fg(Color::Red)),
+                Some(ServerRuntimeState::Stopping) => {
+                    ("STOPPING", Style::default().fg(Color::DarkGray))
+                }
+                Some(ServerRuntimeState::Stopped) => {
+                    ("STOPPED", Style::default().fg(Color::DarkGray))
+                }
+                None => ("OFFLINE", Style::default().fg(Color::DarkGray)),
             };
-            let enabled_text = if srv.enabled { "yes" } else { "no" };
+            let enabled_text = if enabled { "yes" } else { "no" };
+
             if compact {
                 Row::new(vec![
-                    Cell::from(srv.name.as_str()),
+                    Cell::from(name.as_str()),
                     Cell::from(Span::styled(state_text, state_style)),
                     Cell::from(enabled_text),
                 ])
             } else {
-                let latency_text = srv
-                    .avg_latency_ms
+                let mode_text = match cfg {
+                    Some(c) if c.managed_npm.is_some() => {
+                        let npm = c.managed_npm.as_ref();
+                        npm.map(|n| format!("local {}@{}", n.package_name, n.installed_version))
+                            .unwrap_or_else(|| "local npm".to_string())
+                    }
+                    Some(c)
+                        if c.transport == TransportKind::Stdio
+                            && c.command.as_deref().is_some_and(is_npx_command) =>
+                    {
+                        "npx".to_string()
+                    }
+                    Some(c) => format!("{:?}", c.transport).to_ascii_lowercase(),
+                    None => "-".to_string(),
+                };
+                let tools = status
+                    .map(|s| s.tool_count.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let latency = status
+                    .and_then(|s| s.avg_latency_ms)
                     .map(|ms| format!("{ms}ms"))
                     .unwrap_or_else(|| "-".to_string());
-                let err_text = srv.last_error.as_deref().unwrap_or("-");
+                let info = status
+                    .and_then(|s| s.last_error.as_deref())
+                    .or_else(|| cfg.and_then(|c| c.url.as_deref().or(c.command.as_deref())))
+                    .unwrap_or("-");
 
                 Row::new(vec![
-                    Cell::from(srv.name.as_str()),
+                    Cell::from(name.as_str()),
                     Cell::from(Span::styled(state_text, state_style)),
                     Cell::from(enabled_text),
-                    Cell::from(srv.tool_count.to_string()),
-                    Cell::from(latency_text),
-                    Cell::from(err_text),
+                    Cell::from(truncate_chars(&mode_text, 22)),
+                    Cell::from(tools),
+                    Cell::from(latency),
+                    Cell::from(truncate_chars(info, 28)),
                 ])
             }
         })
@@ -199,11 +488,12 @@ fn render_servers_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         ]
     } else {
         vec![
-            Constraint::Percentage(22),
+            Constraint::Percentage(18),
             Constraint::Length(10),
-            Constraint::Length(8),
+            Constraint::Length(4),
+            Constraint::Length(22),
             Constraint::Length(6),
-            Constraint::Length(9),
+            Constraint::Length(8),
             Constraint::Min(10),
         ]
     };
@@ -215,9 +505,7 @@ fn render_servers_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         .highlight_symbol("> ");
 
     let mut state = TableState::default();
-    state.select(Some(
-        app.selected_server.min(app.servers.len().saturating_sub(1)),
-    ));
+    state.select(Some(app.selected_server.min(names.len().saturating_sub(1))));
     frame.render_stateful_widget(table, area, &mut state);
 }
 
@@ -228,12 +516,20 @@ fn render_clients_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         .split(area);
 
     let compact = area.width < 65;
+    let local_focused = app.clients_focus == ClientsFocus::Local;
 
-    // Local detected clients
     let local_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(BORDER_STYLE)
-        .title(" Local MCP Clients ");
+        .border_style(if local_focused {
+            FOCUSED_BORDER_STYLE
+        } else {
+            BORDER_STYLE
+        })
+        .title(if local_focused {
+            " Local MCP Clients [FOCUSED] "
+        } else {
+            " Local MCP Clients "
+        });
 
     if app.local_clients.is_empty() {
         frame.render_widget(
@@ -286,22 +582,40 @@ fn render_clients_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ]
         } else {
             vec![
-                Constraint::Percentage(24),
+                Constraint::Percentage(22),
                 Constraint::Length(10),
                 Constraint::Length(10),
                 Constraint::Length(12),
                 Constraint::Min(10),
             ]
         };
-        let table = Table::new(rows, widths).header(header).block(local_block);
-        frame.render_widget(table, chunks[0]);
+        let mut table = Table::new(rows, widths).header(header).block(local_block);
+        if local_focused {
+            table = table
+                .row_highlight_style(SELECTED_STYLE)
+                .highlight_symbol("> ");
+        }
+        let mut state = TableState::default();
+        state.select(Some(
+            app.selected_local_client
+                .min(app.local_clients.len().saturating_sub(1)),
+        ));
+        frame.render_stateful_widget(table, chunks[0], &mut state);
     }
 
-    // Cloud OAuth clients
+    let cloud_focused = app.clients_focus == ClientsFocus::Cloud;
     let cloud_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(BORDER_STYLE)
-        .title(" Cloud Clients (OAuth) ");
+        .border_style(if cloud_focused {
+            FOCUSED_BORDER_STYLE
+        } else {
+            BORDER_STYLE
+        })
+        .title(if cloud_focused {
+            " Cloud Clients (OAuth) [FOCUSED] "
+        } else {
+            " Cloud Clients (OAuth) "
+        });
 
     if app.cloud_clients.is_empty() {
         let msg = if app.connected {
@@ -360,11 +674,12 @@ fn render_clients_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 Constraint::Min(10),
             ]
         };
-        let table = Table::new(rows, widths)
-            .header(header)
-            .block(cloud_block)
-            .row_highlight_style(SELECTED_STYLE)
-            .highlight_symbol("> ");
+        let mut table = Table::new(rows, widths).header(header).block(cloud_block);
+        if cloud_focused {
+            table = table
+                .row_highlight_style(SELECTED_STYLE)
+                .highlight_symbol("> ");
+        }
 
         let mut state = TableState::default();
         state.select(Some(
@@ -415,9 +730,16 @@ fn render_secrets_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             .style(HEADER_STYLE)
             .height(1)
     } else {
-        Row::new(vec!["Key", "Kind", "Label", "Allowed Tools", "Stored"])
-            .style(HEADER_STYLE)
-            .height(1)
+        Row::new(vec![
+            "Key",
+            "Kind",
+            "Label",
+            "Allowed Tools",
+            "Approval",
+            "Stored",
+        ])
+        .style(HEADER_STYLE)
+        .height(1)
     };
 
     let rows: Vec<Row<'_>> = app
@@ -437,11 +759,13 @@ fn render_secrets_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 } else {
                     row.allowed_tools.join(", ")
                 };
+                let approval = format!("{:?}", row.approval).to_ascii_lowercase();
                 Row::new(vec![
                     Cell::from(row.key.as_str()),
                     Cell::from(row.namespace.label()),
                     Cell::from(row.label.as_str()),
-                    Cell::from(tools),
+                    Cell::from(truncate_chars(&tools, 26)),
+                    Cell::from(approval),
                     Cell::from(stored),
                 ])
             }
@@ -456,10 +780,11 @@ fn render_secrets_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         ]
     } else {
         vec![
-            Constraint::Percentage(24),
+            Constraint::Percentage(22),
             Constraint::Length(7),
-            Constraint::Percentage(24),
+            Constraint::Percentage(22),
             Constraint::Min(12),
+            Constraint::Length(9),
             Constraint::Length(7),
         ]
     };
@@ -501,7 +826,7 @@ fn render_profiles_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
 
     if names.is_empty() {
         frame.render_widget(
-            Paragraph::new("No profiles configured.").block(list_block),
+            Paragraph::new("No profiles configured. Press [a] to create one.").block(list_block),
             chunks[0],
         );
         frame.render_widget(
@@ -555,6 +880,15 @@ fn render_profiles_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             Span::styled("Servers: ", Style::default().fg(Color::Cyan)),
             Span::raw(servers),
         ]));
+        let assets = if profile.assets.is_empty() {
+            "(none)".to_string()
+        } else {
+            profile.assets.join(", ")
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Assets:  ", Style::default().fg(Color::Cyan)),
+            Span::raw(assets),
+        ]));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("Tool rules:", HEADER_STYLE)));
         if profile.tools.is_empty() {
@@ -586,32 +920,206 @@ fn render_profiles_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     );
 }
 
+fn render_assets_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
+    let direction = if area.width < 70 {
+        Direction::Vertical
+    } else {
+        Direction::Horizontal
+    };
+    let panes = Layout::default()
+        .direction(direction)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(area);
+
+    let left_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(BORDER_STYLE)
+        .title(format!(
+            " Encrypted Assets & Skills ({}) ",
+            app.assets.len()
+        ));
+
+    if app.assets.is_empty() {
+        let empty = Paragraph::new(
+            "No assets stored yet.\nPress [a] to add one or [i] to import from local clients.",
+        )
+        .style(Style::default().fg(Color::DarkGray))
+        .wrap(Wrap { trim: true })
+        .block(left_block);
+        frame.render_widget(empty, panes[0]);
+    } else {
+        let header = Row::new(["ID", "Type", "Scope", "Status", "Targets"])
+            .style(HEADER_STYLE)
+            .bottom_margin(1);
+        let rows: Vec<Row<'_>> = app
+            .assets
+            .iter()
+            .map(|asset| {
+                let target_rows = app.statuses_for_asset(&asset.id);
+                let (status_label, status_color) = if !asset.enabled {
+                    ("Disabled", Color::DarkGray)
+                } else {
+                    match app.drift_for_asset(&asset.id) {
+                        DriftStatus::InSync => ("InSync", Color::Green),
+                        DriftStatus::Outdated => ("Outdated", Color::Yellow),
+                        DriftStatus::NotInstalled => ("Pending", Color::Yellow),
+                        DriftStatus::LocalModified => ("LocalMod", Color::Cyan),
+                        DriftStatus::Conflict => ("Conflict", Color::Red),
+                    }
+                };
+                Row::new([
+                    Cell::from(truncate_chars(&asset.id, 24)),
+                    Cell::from(asset.kind.as_str()),
+                    Cell::from(asset.scope.as_str()),
+                    Cell::from(Span::styled(
+                        status_label,
+                        Style::default().fg(status_color),
+                    )),
+                    Cell::from(target_rows.len().to_string()),
+                ])
+            })
+            .collect();
+
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Percentage(34),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(10),
+                Constraint::Length(8),
+            ],
+        )
+        .header(header)
+        .block(left_block)
+        .row_highlight_style(SELECTED_STYLE);
+
+        let mut table_state = TableState::default().with_selected(Some(app.selected_asset));
+        frame.render_stateful_widget(table, panes[0], &mut table_state);
+    }
+
+    let right_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(BORDER_STYLE)
+        .title(" Asset Details & Destinations ");
+
+    if let Some(asset) = app.assets.get(app.selected_asset) {
+        let short_sha = &asset.bundle_sha256[..12.min(asset.bundle_sha256.len())];
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("ID: ", HEADER_STYLE),
+                Span::raw(asset.id.as_str()),
+            ]),
+            Line::from(vec![
+                Span::styled("Kind: ", HEADER_STYLE),
+                Span::raw(asset.kind.as_str()),
+                Span::raw("  |  "),
+                Span::styled("Scope: ", HEADER_STYLE),
+                Span::raw(asset.scope.as_str()),
+            ]),
+            Line::from(vec![
+                Span::styled("SHA-256: ", HEADER_STYLE),
+                Span::raw(short_sha),
+                Span::raw(if asset.sensitive {
+                    "  [SENSITIVE 0600]"
+                } else {
+                    ""
+                }),
+            ]),
+        ];
+        if !asset.description.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Desc: ", HEADER_STYLE),
+                Span::raw(asset.description.as_str()),
+            ]));
+        }
+        if !asset.tags.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Tags: ", HEADER_STYLE),
+                Span::raw(asset.tags.join(", ")),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Client Destinations:",
+            HEADER_STYLE,
+        )));
+
+        let targets = app.statuses_for_asset(&asset.id);
+        if targets.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (no active targets detected)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            for t in targets {
+                let color = match t.drift {
+                    DriftStatus::InSync => Color::Green,
+                    DriftStatus::Outdated | DriftStatus::NotInstalled => Color::Yellow,
+                    DriftStatus::LocalModified => Color::Cyan,
+                    DriftStatus::Conflict => Color::Red,
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(format!("  {} ", t.client_id)),
+                    Span::styled(
+                        format!("[{}]", t.drift.as_str()),
+                        Style::default().fg(color),
+                    ),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", truncate_chars(&t.path.display().to_string(), 42)),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .block(right_block),
+            panes[1],
+        );
+    } else {
+        let empty = Paragraph::new("Select an asset to inspect its client sync destinations.")
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: true })
+            .block(right_block);
+        frame.render_widget(empty, panes[1]);
+    }
+}
+
 fn render_logs_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
+    let filtered = app.filtered_logs();
+    let follow_tag = if app.log_follow { "follow" } else { "paused" };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(BORDER_STYLE)
-        .title(format!(" Logs & Audit ({}) ", app.logs.len()));
+        .title(format!(
+            " Logs & Audit ({}/{}) [filter={} | {follow_tag}] ",
+            filtered.len(),
+            app.logs.len(),
+            app.log_filter.label()
+        ));
 
-    if app.logs.is_empty() {
+    if filtered.is_empty() {
         frame.render_widget(
-            Paragraph::new("No log or audit entries yet.").block(block),
+            Paragraph::new("No matching log or audit entries.").block(block),
             area,
         );
         return;
     }
 
     let inner_height = area.height.saturating_sub(2) as usize;
-    let max_scroll = app.logs.len().saturating_sub(1);
+    let max_scroll = filtered.len().saturating_sub(1);
     let start = app.log_scroll.min(max_scroll);
     let end = if inner_height == 0 {
         start
     } else {
-        start.saturating_add(inner_height).min(app.logs.len())
+        start.saturating_add(inner_height).min(filtered.len())
     };
 
-    let items: Vec<ListItem<'_>> = app
-        .logs
-        .iter()
+    let items: Vec<ListItem<'_>> = filtered
+        .into_iter()
         .skip(start)
         .take(end.saturating_sub(start))
         .map(|row| {
@@ -637,6 +1145,124 @@ fn render_logs_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         .collect();
 
     frame.render_widget(List::new(items).block(block), area);
+}
+
+fn render_system_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(9), Constraint::Min(4)])
+        .split(area);
+
+    let daemon_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(BORDER_STYLE)
+        .title(" Daemon & Tunnel Runtime ");
+
+    let daemon_lines = if let Some(ref st) = app.daemon_status {
+        let vault = if st.vault_unlocked {
+            Span::styled("UNLOCKED", Style::default().fg(Color::Green))
+        } else {
+            Span::styled("LOCKED", Style::default().fg(Color::Yellow))
+        };
+        let tunnel_state = if st.tunnel.active {
+            Span::styled(
+                st.tunnel.public_url.as_deref().unwrap_or("active"),
+                Style::default().fg(Color::Green),
+            )
+        } else {
+            Span::styled("inactive", Style::default().fg(Color::DarkGray))
+        };
+        vec![
+            Line::from(vec![
+                Span::styled("Status:   ", HEADER_STYLE),
+                Span::styled("RUNNING", Style::default().fg(Color::Green)),
+                Span::raw(format!(" (PID {})", st.pid)),
+            ]),
+            Line::from(vec![
+                Span::styled("HTTP:     ", HEADER_STYLE),
+                Span::raw(&st.http_bind),
+                Span::raw("   "),
+                Span::styled("Vault: ", HEADER_STYLE),
+                vault,
+            ]),
+            Line::from(vec![
+                Span::styled("Tunnel:   ", HEADER_STYLE),
+                Span::raw(format!("{} (", st.tunnel.driver)),
+                tunnel_state,
+                Span::raw(format!(", profile={})", st.tunnel.profile)),
+            ]),
+            Line::from(vec![
+                Span::styled("Pending:  ", HEADER_STYLE),
+                Span::raw(format!("{} approval(s)", st.pending_approvals)),
+            ]),
+            Line::from(vec![
+                Span::styled("Actions:  ", HEADER_STYLE),
+                Span::raw(
+                    "[s] Start  [x] Stop  [c] Reload Config  [d] Run Doctor  [l/u] Lock/Unlock",
+                ),
+            ]),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled("Status:   ", HEADER_STYLE),
+                Span::styled("OFFLINE", Style::default().fg(Color::Red)),
+            ]),
+            Line::from(""),
+            Line::from("Vaulty daemon is not running."),
+            Line::from("Press [s] to start the detached daemon or [d] to run diagnostics."),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(daemon_lines)
+            .block(daemon_block)
+            .wrap(Wrap { trim: true }),
+        chunks[0],
+    );
+
+    let doctor_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(BORDER_STYLE)
+        .title(if app.doctor_running {
+            " Doctor Diagnostics (running...) "
+        } else {
+            " Doctor Diagnostics "
+        });
+
+    if let Some(ref report) = app.doctor_report {
+        let mut lines = Vec::new();
+        for check in &report.checks {
+            let (tag, color) = match check.status {
+                CheckStatus::Ok => ("[OK]   ", Color::Green),
+                CheckStatus::Warn => ("[WARN] ", Color::Yellow),
+                CheckStatus::Error => ("[ERR]  ", Color::Red),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(tag, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{}: ", check.name), HEADER_STYLE),
+                Span::raw(&check.message),
+            ]));
+            if let Some(ref hint) = check.hint {
+                lines.push(Line::from(Span::styled(
+                    format!("        Hint: {hint}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(doctor_block)
+                .wrap(Wrap { trim: true }),
+            chunks[1],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new("No doctor report yet. Press [d] to run all diagnostic checks.")
+                .style(Style::default().fg(Color::DarkGray))
+                .block(doctor_block),
+            chunks[1],
+        );
+    }
 }
 
 fn render_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
@@ -691,21 +1317,33 @@ fn render_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     } else {
         match app.active_tab {
             TuiTab::Servers => {
-                " [1-5/Tab] Tabs  [j/k] Select  [Space] Toggle  [r] Restart  [q] Quit"
+                " [a] Add [e] Edit [d] Del [i] Import [m/M] Migrate [u/U] Update [Space] Toggle [r] Restart [?] Help"
             }
-            TuiTab::Clients => " [1-5/Tab] Tabs  [j/k] Select  [p] Pair PIN  [x] Revoke  [q] Quit",
+            TuiTab::Clients => {
+                " [h/l] Panel [c] Connect [d] Disconnect [p] Pair [x] Revoke [?] Help"
+            }
             TuiTab::Secrets => {
-                " [1-5/Tab] Tabs  [j/k] Select  [a] Add  [d] Del  [l] Lock  [u] Unlock  [q] Quit"
+                " [a] Add [e] Edit [d] Del [l] Lock [u] Unlock [?] Help"
             }
-            TuiTab::Profiles => " [1-5/Tab] Tabs  [j/k] Select Profile  [R] Refresh  [q] Quit",
+            TuiTab::Profiles => {
+                " [a] New [d] Del [x] Secrets [s] Servers [A] Assets [t] Tool Rule [?] Help"
+            }
+            TuiTab::Assets => {
+                " [a] Add [v] View [s/S/o] Sync [p] Pull [i] Import [e] Toggle [u] Uninstall [d] Del [?] Help"
+            }
             TuiTab::Logs => {
-                " [1-5/Tab] Tabs  [j/k] Scroll  [PgUp/PgDn] Page  [g/G] Top/End  [q] Quit"
+                " [j/k] Scroll [PgUp/PgDn] Page [g/G] Top/End [f] Follow [l] Filter [r] Reload [?] Help"
+            }
+            TuiTab::System => {
+                " [s] Start [x] Stop [c] Reload [d] Doctor [l/u] Lock/Unlock [?] Help"
+            }
+            TuiTab::Hub => {
+                " [Enter/i] Install [j/k] Select [/] Search [c] Category [t] Trends [r] Refresh [?] Help"
             }
         }
     };
 
-    let mut lines = Vec::new();
-    lines.push(status_line);
+    let mut lines = vec![status_line];
     if area.height >= 2 {
         if let Some(ref toast) = app.toast {
             let style = if toast.is_error {
@@ -736,55 +1374,240 @@ fn render_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(footer_block), area);
 }
 
-fn render_add_secret_modal(frame: &mut Frame<'_>, modal: &AddSecretModal, area: Rect) {
-    let popup = centered_rect(72, 11, area);
+fn render_form_modal(frame: &mut Frame<'_>, modal: &FormModal, area: Rect) {
+    let desired_height = (modal.fields.len() as u16).saturating_add(5);
+    let height = desired_height.min(area.height.max(3));
+    let popup = centered_rect(80, height, area);
     frame.render_widget(Clear, popup);
 
-    let key_style = field_style(modal.focus == AddSecretField::Key);
-    let kind_style = field_style(modal.focus == AddSecretField::Kind);
-    let value_style = field_style(modal.focus == AddSecretField::Value);
+    let inner_h = popup.height.saturating_sub(4) as usize;
+    let start = if inner_h > 0 && modal.focus >= inner_h {
+        modal.focus + 1 - inner_h
+    } else {
+        0
+    };
 
-    let masked = modal.masked_value();
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Key:   ", HEADER_STYLE),
-            Span::styled(format!(" {} ", modal.key), key_style),
-        ]),
-        Line::from(vec![
-            Span::styled("Kind:  ", HEADER_STYLE),
-            Span::styled(format!(" [{}] ", modal.kind.label()), kind_style),
-            Span::styled(" (Space to toggle)", Style::default().fg(Color::DarkGray)),
-        ]),
-        Line::from(vec![
-            Span::styled("Value: ", HEADER_STYLE),
-            Span::styled(format!(" {} ", masked), value_style),
-        ]),
-        Line::from(""),
-    ];
+    let mut lines = Vec::new();
+    for (idx, field) in modal
+        .fields
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(inner_h.max(1))
+    {
+        let focused = idx == modal.focus;
+        let label = format!("{:<22} ", field.label);
+        let value = field.kind.display_value();
+        let req_mark = if field.required { "*" } else { " " };
+        let mut spans = vec![
+            Span::styled(req_mark, Style::default().fg(Color::Yellow)),
+            Span::styled(
+                label,
+                if focused {
+                    HEADER_STYLE
+                } else {
+                    Style::default()
+                },
+            ),
+            Span::styled(format!(" {value} "), field_style(focused)),
+        ];
+        if !field.hint.is_empty() && popup.width >= 60 {
+            spans.push(Span::styled(
+                format!("  ({})", field.hint),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
 
     if let Some(ref err) = modal.error {
         lines.push(Line::from(Span::styled(
             err.as_str(),
-            Style::default().fg(Color::Red),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
     } else {
-        lines.push(Line::from(Span::styled(
-            "Input is masked and zeroized on submit or cancel.",
-            Style::default().fg(Color::DarkGray),
-        )));
+        lines.push(Line::from(""));
     }
-
     lines.push(Line::from(Span::styled(
-        "[Tab] Next  [Space] Toggle Kind  [Enter] Save  [Esc] Cancel",
+        "[Tab/Up/Down] Field  [Space/Arrows] Toggle/Cycle  [Enter] Submit  [Esc] Cancel",
         Style::default().fg(Color::DarkGray),
     )));
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" Add Secret ");
+        .border_style(FOCUSED_BORDER_STYLE)
+        .title(format!(" {} ", modal.title));
     frame.render_widget(
         Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn render_confirm_modal(frame: &mut Frame<'_>, modal: &ConfirmModal, area: Rect) {
+    let height = if modal.option_label.is_some() { 9 } else { 7 };
+    let popup = centered_rect(64, height, area);
+    frame.render_widget(Clear, popup);
+
+    let mut lines = vec![Line::from(""), Line::from(modal.message.as_str())];
+    if let Some(ref label) = modal.option_label {
+        let check = if modal.option_checked { "[x]" } else { "[ ]" };
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{check} {label}"), HEADER_STYLE),
+            Span::styled("  (Space to toggle)", Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "[y/Enter] Confirm   [n/Esc] Cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .title(format!(" {} ", modal.title));
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+fn render_select_modal(frame: &mut Frame<'_>, modal: &SelectModal, area: Rect) {
+    let height = (modal.options.len() as u16 + 5).clamp(7, 16);
+    let popup = centered_rect(62, height, area);
+    frame.render_widget(Clear, popup);
+
+    let items: Vec<ListItem<'_>> = modal
+        .options
+        .iter()
+        .map(|opt| {
+            let prefix = if matches!(
+                modal.kind,
+                super::forms::SelectKind::ToggleProfileServer { .. }
+                    | super::forms::SelectKind::ToggleProfileAsset { .. }
+            ) {
+                if opt.checked {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            } else {
+                "  "
+            };
+            ListItem::new(format!("{prefix}{}", opt.label))
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(FOCUSED_BORDER_STYLE)
+        .title(format!(" {} ", modal.title));
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(SELECTED_STYLE);
+    let mut state = ListState::default().with_selected(Some(modal.selected));
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn render_asset_inspect_modal(frame: &mut Frame<'_>, modal: &AssetInspectModal, area: Rect) {
+    let popup = centered_rect(82, area.height.saturating_sub(4).max(8), area);
+    frame.render_widget(Clear, popup);
+
+    let title = if let Some(ref rel) = modal.preview_rel_path {
+        format!(" Asset '{}' — {} ", modal.asset_id, rel)
+    } else {
+        format!(" Inspect Asset '{}' ", modal.asset_id)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(FOCUSED_BORDER_STYLE)
+        .title(title);
+
+    if modal.loading {
+        frame.render_widget(Paragraph::new("Loading...").block(block), popup);
+        return;
+    }
+
+    if let Some(ref content) = modal.preview_content {
+        let lines: Vec<Line<'_>> = content
+            .lines()
+            .skip(modal.preview_scroll)
+            .map(|l| Line::from(l.to_string()))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            popup,
+        );
+        return;
+    }
+
+    let mut lines = Vec::new();
+    if let Some(ref err) = modal.error {
+        lines.push(Line::from(Span::styled(
+            err.as_str(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    if modal.sensitive {
+        let state = if modal.reveal_sensitive {
+            "ALLOWED"
+        } else {
+            "HIDDEN"
+        };
+        lines.push(Line::from(Span::styled(
+            format!("Sensitive asset — preview {state} (press [r] to toggle)"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    if modal.files.is_empty() {
+        lines.push(Line::from("No files found in bundle."));
+    } else {
+        for (idx, f) in modal.files.iter().enumerate() {
+            let style = if idx == modal.selected {
+                SELECTED_STYLE
+            } else {
+                Style::default()
+            };
+            let exec = if f.executable { "x" } else { "-" };
+            lines.push(Line::from(Span::styled(
+                format!("[{exec}] {:<36} {} B", f.rel_path, f.size_bytes),
+                style,
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "[j/k] Select  [Enter] Preview  [Backspace] Back  [r] Reveal sensitive  [Esc] Close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+fn render_help_modal(frame: &mut Frame<'_>, modal: &HelpModal, tab: TuiTab, area: Rect) {
+    let popup = centered_rect(76, area.height.saturating_sub(4).max(8), area);
+    frame.render_widget(Clear, popup);
+
+    let all_lines = help_lines_for(tab);
+    let visible: Vec<Line<'_>> = all_lines
+        .into_iter()
+        .skip(modal.scroll)
+        .map(Line::from)
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(FOCUSED_BORDER_STYLE)
+        .title(" Vaulty TUI Help ([Esc/?] Close) ");
+    frame.render_widget(
+        Paragraph::new(visible)
             .block(block)
             .wrap(Wrap { trim: false }),
         popup,
@@ -881,7 +1704,7 @@ fn render_pairing_modal(frame: &mut Frame<'_>, modal: &PairingModal, now_unix: u
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(FOCUSED_BORDER_STYLE)
         .title(" Cloud Pairing PIN ");
     frame.render_widget(
         Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),

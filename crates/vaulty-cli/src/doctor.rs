@@ -212,10 +212,13 @@ pub async fn run_doctor_with(paths: &VaultyPaths, opts: &DoctorOptions) -> Docto
     );
 
     // 5. Upstream Server Dependencies
-    let upstream_check = check_upstream_dependencies(cfg_ref, &enriched_path);
+    let upstream_check = check_upstream_dependencies(paths, cfg_ref, &enriched_path);
 
     // 6. Remote / Tunnel Readiness
     let remote_check = check_remote_and_tunnel(paths, cfg_ref, &enriched_path);
+
+    // 7. Encrypted Assets & Skills Storage
+    let assets_check = check_assets(paths, cfg_ref);
 
     DoctorReport::from_checks(vec![
         vault_check,
@@ -224,6 +227,7 @@ pub async fn run_doctor_with(paths: &VaultyPaths, opts: &DoctorOptions) -> Docto
         clients_check,
         upstream_check,
         remote_check,
+        assets_check,
     ])
 }
 
@@ -858,7 +862,11 @@ fn url_matches_loopback_port(url: &str, expected_port: u16) -> bool {
 // Check 5: Upstream Server Dependencies
 // ---------------------------------------------------------------------------
 
-fn check_upstream_dependencies(cfg: Option<&Config>, enriched_path: &str) -> DoctorCheck {
+fn check_upstream_dependencies(
+    paths: &VaultyPaths,
+    cfg: Option<&Config>,
+    enriched_path: &str,
+) -> DoctorCheck {
     let name = "Upstream Dependencies".to_string();
     let Some(cfg) = cfg else {
         return DoctorCheck {
@@ -885,15 +893,44 @@ fn check_upstream_dependencies(cfg: Option<&Config>, enriched_path: &str) -> Doc
     for (srv_name, srv) in &cfg.servers {
         match srv.transport {
             TransportKind::Stdio => {
+                let sev = if srv.enabled {
+                    CheckStatus::Error
+                } else {
+                    CheckStatus::Warn
+                };
+                let state_label = if srv.enabled { "enabled" } else { "disabled" };
+
+                if let Some(ref npm) = srv.managed_npm {
+                    let pkg_dir = paths.mcp_package_dir(srv_name);
+                    let bin_path = Path::new(&npm.bin_path);
+                    if !pkg_dir.is_dir() || !bin_path.is_file() {
+                        status = status.escalate(sev);
+                        messages.push(format!(
+                            "server '{srv_name}' ({state_label}) local npm entry '{}' is missing",
+                            npm.bin_path
+                        ));
+                        hints.push(format!(
+                            "Run `vaulty npm update {srv_name}` to reinstall the local MCP package."
+                        ));
+                        continue;
+                    }
+                    if npm.run_with_node && resolve_executable("node", enriched_path).is_none() {
+                        status = status.escalate(sev);
+                        messages.push(format!(
+                            "server '{srv_name}' ({state_label}) requires 'node' in PATH to run '{}'",
+                            npm.bin_path
+                        ));
+                        hints.push(
+                            "Install Node.js or ensure `node` is available in PATH.".to_string(),
+                        );
+                        continue;
+                    }
+                    continue;
+                }
+
                 let cmd = srv.command.as_deref().unwrap_or("").trim();
                 if cmd.is_empty() || resolve_executable(cmd, enriched_path).is_none() {
-                    let sev = if srv.enabled {
-                        CheckStatus::Error
-                    } else {
-                        CheckStatus::Warn
-                    };
                     status = status.escalate(sev);
-                    let state_label = if srv.enabled { "enabled" } else { "disabled" };
                     messages.push(format!(
                         "server '{srv_name}' ({state_label}) command '{cmd}' not found in PATH"
                     ));
@@ -1113,6 +1150,130 @@ fn check_remote_and_tunnel(
 }
 
 // ---------------------------------------------------------------------------
+// 7. Encrypted Assets & Skills Storage
+// ---------------------------------------------------------------------------
+
+fn check_assets(paths: &VaultyPaths, cfg: Option<&Config>) -> DoctorCheck {
+    let name = "Assets & Skills".to_string();
+    let assets_dir = paths.assets_dir();
+    let mut status = CheckStatus::Ok;
+    let mut messages = Vec::new();
+    let mut hints = Vec::new();
+
+    if assets_dir.exists() {
+        if let Some(perm_warn) = check_unix_strict_perms(&assets_dir, 0o700) {
+            status = status.escalate(CheckStatus::Error);
+            messages.push(perm_warn);
+            hints.push(format!("Run `chmod 700 {}`.", assets_dir.display()));
+        }
+    }
+
+    let state_file = paths.assets_state_file();
+    if state_file.exists() {
+        if let Some(perm_warn) = check_unix_strict_perms(&state_file, 0o600) {
+            status = status.escalate(CheckStatus::Error);
+            messages.push(perm_warn);
+            hints.push(format!("Run `chmod 600 {}`.", state_file.display()));
+        }
+        if let Err(err) = vaulty_assets::AssetSyncState::load_from(&state_file) {
+            status = status.escalate(CheckStatus::Error);
+            messages.push(format!("assets-state.json unreadable: {err}"));
+            hints.push("Run `vaulty asset status` or remove corrupted assets-state.json.".into());
+        }
+    }
+
+    let Some(cfg) = cfg else {
+        if messages.is_empty() {
+            messages.push("skipped asset consistency checks (config.toml invalid)".into());
+            status = status.escalate(CheckStatus::Warn);
+        }
+        return DoctorCheck {
+            name,
+            status,
+            message: messages.join("; "),
+            hint: (!hints.is_empty()).then(|| hints.join(" ")),
+        };
+    };
+
+    let mut missing_blobs = Vec::new();
+    let mut corrupt_blobs = Vec::new();
+    for asset_id in cfg.assets.keys() {
+        let blob_path = paths.asset_blob_file(asset_id);
+        if !blob_path.exists() {
+            missing_blobs.push(asset_id.clone());
+            continue;
+        }
+        if let Some(perm_warn) = check_unix_strict_perms(&blob_path, 0o600) {
+            status = status.escalate(CheckStatus::Error);
+            messages.push(perm_warn);
+            hints.push(format!("Run `chmod 600 {}`.", blob_path.display()));
+        }
+        match fs::read(&blob_path) {
+            Ok(bytes) => {
+                if let Err(err) = vaulty_assets::validate_asset_envelope_header(&bytes) {
+                    corrupt_blobs.push(format!("{asset_id} ({err})"));
+                }
+            }
+            Err(err) => corrupt_blobs.push(format!("{asset_id} ({err})")),
+        }
+    }
+
+    if !missing_blobs.is_empty() {
+        status = status.escalate(CheckStatus::Error);
+        messages.push(format!(
+            "missing encrypted blob(s) for: {}",
+            missing_blobs.join(", ")
+        ));
+        hints.push("Re-import missing assets with `vaulty asset add --overwrite` or remove them with `vaulty asset rm`.".into());
+    }
+    if !corrupt_blobs.is_empty() {
+        status = status.escalate(CheckStatus::Error);
+        messages.push(format!(
+            "corrupted .vasset envelope(s): {}",
+            corrupt_blobs.join(", ")
+        ));
+        hints.push("Restore from backup or re-add corrupted assets.".into());
+    }
+
+    // Check for orphan .vasset files not referenced in config.toml
+    let mut orphan_blobs = Vec::new();
+    if let Ok(entries) = fs::read_dir(&assets_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("vasset") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if !cfg.assets.contains_key(stem) {
+                        orphan_blobs.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !orphan_blobs.is_empty() {
+        orphan_blobs.sort();
+        status = status.escalate(CheckStatus::Warn);
+        messages.push(format!(
+            "orphan .vasset file(s) not in config.toml: {}",
+            orphan_blobs.join(", ")
+        ));
+        hints.push(
+            "Remove unused orphan .vasset files from the assets directory if obsolete.".into(),
+        );
+    }
+
+    if messages.is_empty() {
+        messages.push(format!("{} encrypted asset(s) verified", cfg.assets.len()));
+    }
+
+    DoctorCheck {
+        name,
+        status,
+        message: messages.join("; "),
+        hint: (!hints.is_empty()).then(|| hints.join(" ")),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Platform helpers
 // ---------------------------------------------------------------------------
 
@@ -1141,7 +1302,7 @@ fn check_unix_strict_perms(path: &Path, expected_mode: u32) -> Option<String> {
 }
 
 /// Resolves an executable path without spawning it, checking enriched `PATH` and executable bits.
-fn resolve_executable(command: &str, enriched_path: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_executable(command: &str, enriched_path: &str) -> Option<PathBuf> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return None;
@@ -1272,7 +1433,7 @@ mod tests {
         write_atomic_secure(&paths.state_file(), b"{}").unwrap();
 
         let report = run_doctor_with(&paths, &test_opts(Some(String::new()), true)).await;
-        assert_eq!(report.checks.len(), 6);
+        assert_eq!(report.checks.len(), 7);
         assert!(report.healthy, "expected healthy report: {report:?}");
         assert_eq!(report.summary.error, 0);
         assert_eq!(
@@ -1357,6 +1518,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 lifecycle: LifecycleMode::Shared,
                 idle_timeout_secs: 0,
+                managed_npm: None,
             },
         );
         cfg.save_to(&paths.config_file()).unwrap();
@@ -1426,6 +1588,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 lifecycle: LifecycleMode::Shared,
                 idle_timeout_secs: 0,
+                managed_npm: None,
             },
         );
         cfg.save_to(&paths.config_file()).unwrap();
@@ -1435,6 +1598,53 @@ mod tests {
         let upstream = find_check(&report, "Upstream Dependencies");
         assert_eq!(upstream.status, CheckStatus::Error);
         assert!(upstream.message.contains("ghost"));
+    }
+
+    #[tokio::test]
+    async fn missing_managed_npm_bin_reports_error_with_update_hint() {
+        let dir = tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let missing_bin = paths
+            .mcp_package_dir("localmcp")
+            .join("node_modules/pkg/index.js");
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "localmcp".to_string(),
+            ServerConfig {
+                enabled: true,
+                transport: TransportKind::Stdio,
+                command: Some("node".to_string()),
+                args: vec![missing_bin.to_string_lossy().into_owned()],
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                lifecycle: LifecycleMode::Shared,
+                idle_timeout_secs: 0,
+                managed_npm: Some(vaulty_core::config::ManagedNpmConfig {
+                    package: "pkg".into(),
+                    package_name: "pkg".into(),
+                    installed_version: "1.0.0".into(),
+                    bin_name: "pkg".into(),
+                    bin_path: missing_bin.to_string_lossy().into_owned(),
+                    run_with_node: true,
+                    explicit_bin: None,
+                    server_args: Vec::new(),
+                }),
+            },
+        );
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let report = run_doctor_with(&paths, &test_opts(Some(String::new()), true)).await;
+        let upstream = find_check(&report, "Upstream Dependencies");
+        assert_eq!(upstream.status, CheckStatus::Error);
+        assert!(upstream.message.contains("localmcp"));
+        assert!(upstream
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("vaulty npm update localmcp"));
         assert!(upstream.hint.is_some());
     }
 
@@ -1590,5 +1800,50 @@ mod tests {
         assert_eq!(remote_check.status, CheckStatus::Warn);
         assert!(remote_check.message.contains("0644"));
         assert!(remote_check.message.contains("remote tunnel disabled"));
+    }
+
+    #[tokio::test]
+    async fn doctor_assets_check_detects_missing_corrupt_and_orphan_blobs() {
+        let dir = tempdir().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure_dirs().unwrap();
+
+        let store =
+            FileVaultStore::new(paths.vault_file(), Arc::new(OsKeyringMasterKey::default()));
+        store.init_passphrase("doctor-assets-pass").unwrap();
+
+        let mut cfg = Config::default();
+        let bundle =
+            vaulty_assets::AssetBundle::from_single_bytes("rule.md", b"Rule\n", false).unwrap();
+        vaulty_assets::save_asset_blob(&paths, "good-rule", &bundle, &store).unwrap();
+        cfg.assets.insert(
+            "good-rule".into(),
+            vaulty_core::config::AssetConfig::new(
+                vaulty_core::config::AssetKind::Rule,
+                vaulty_core::config::AssetScope::Global,
+                bundle.bundle_sha256.clone(),
+            ),
+        );
+        cfg.save_to(&paths.config_file()).unwrap();
+
+        let ok_report = run_doctor_with(&paths, &test_opts(Some(String::new()), true)).await;
+        assert_eq!(
+            find_check(&ok_report, "Assets & Skills").status,
+            CheckStatus::Ok
+        );
+
+        // Orphan blob triggers Warn
+        write_atomic_secure(&paths.asset_blob_file("orphan-skill"), b"VLTA\x00\x01").unwrap();
+        let warn_report = run_doctor_with(&paths, &test_opts(Some(String::new()), true)).await;
+        let assets_warn = find_check(&warn_report, "Assets & Skills");
+        assert_eq!(assets_warn.status, CheckStatus::Warn);
+        assert!(assets_warn.message.contains("orphan-skill"));
+
+        // Corrupt configured blob triggers Error
+        write_atomic_secure(&paths.asset_blob_file("good-rule"), b"BAD!").unwrap();
+        let err_report = run_doctor_with(&paths, &test_opts(Some(String::new()), true)).await;
+        let assets_err = find_check(&err_report, "Assets & Skills");
+        assert_eq!(assets_err.status, CheckStatus::Error);
+        assert!(assets_err.message.contains("good-rule"));
     }
 }

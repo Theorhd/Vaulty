@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use vaulty_core::config::{ApprovalMode, ExposureMode, LifecycleMode, TransportKind};
+use vaulty_core::config::{
+    ApprovalMode, AssetKind, AssetScope, ExposureMode, LifecycleMode, TransportKind,
+};
 use vaulty_core::ipc::ApprovalDecision;
 use vaulty_vault::SecretNamespace;
 
@@ -51,6 +53,16 @@ pub enum Commands {
     },
     /// Import MCP servers from detected local clients (migrating secrets into the vault)
     Import(ImportArgs),
+    /// Migrate or update locally installed npm MCP packages
+    Npm {
+        #[command(subcommand)]
+        action: NpmCommands,
+    },
+    /// Discover and 1-click install trending MCP servers from the Hub & official registry
+    Hub {
+        #[command(subcommand)]
+        action: HubCommands,
+    },
 
     // --- Secrets ---
     /// Manage encrypted infra and user secrets (values are never passed as CLI args)
@@ -133,8 +145,20 @@ pub enum Commands {
     /// List or resolve pending blind secret injection approval requests
     Approve(ApproveArgs),
 
+    // --- Assets & Skills ---
+    /// Manage encrypted skills, rules, commands, agents, and files across clients
+    Asset {
+        #[command(subcommand)]
+        action: AssetCommands,
+    },
+    /// Shorthand for `vaulty asset` pre-filtered to skills (--kind skill)
+    Skill {
+        #[command(subcommand)]
+        action: AssetCommands,
+    },
+
     // --- Diagnostics ---
-    /// Run Vaulty configuration, vault, daemon, client, and tunnel diagnostics
+    /// Run Vaulty configuration, vault, daemon, client, assets, and tunnel diagnostics
     Doctor,
 }
 
@@ -277,6 +301,9 @@ pub struct AddServerArgs {
     /// Add the server in disabled state
     #[arg(long)]
     pub disabled: bool,
+    /// Keep npx command without installing the MCP package locally
+    #[arg(long)]
+    pub npx: bool,
 }
 
 #[derive(Debug, Args)]
@@ -310,6 +337,9 @@ pub struct EditServerArgs {
     /// Updated idle shutdown timeout in seconds (0 disables idle shutdown)
     #[arg(long)]
     pub idle_timeout: Option<u64>,
+    /// Keep npx command without installing locally (or convert a local npm server back to npx)
+    #[arg(long)]
+    pub npx: bool,
 }
 
 #[derive(Debug, Args)]
@@ -326,6 +356,91 @@ pub struct ImportArgs {
     /// Proceed without interactive confirmation
     #[arg(short, long)]
     pub yes: bool,
+    /// Keep npx commands without installing imported MCP packages locally
+    #[arg(long)]
+    pub npx: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NpmCommands {
+    /// Migrate existing npx MCP servers to local Vaulty-managed npm installs
+    Migrate {
+        /// Optional server name (migrates all npx servers when omitted)
+        name: Option<String>,
+        /// Preview eligible servers without running npm
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Update locally installed npm MCP packages
+    Update {
+        /// Optional server name (updates all managed npm servers when omitted)
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum HubSourceArg {
+    #[default]
+    All,
+    Curated,
+    Registry,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HubCommands {
+    /// List trending and cached MCP servers
+    List {
+        /// Filter by category (dev, search, browser, database, productivity, cloud, filesystem, memory, design, docs, other)
+        #[arg(long)]
+        category: Option<String>,
+        /// Show only featured Top Trends entries
+        #[arg(long)]
+        featured: bool,
+        /// Filter by catalog source
+        #[arg(long, value_enum, default_value_t = HubSourceArg::All)]
+        source: HubSourceArg,
+    },
+    /// Search MCP servers locally (or live against the official MCP Registry with --live)
+    Search {
+        /// Search query (matched against id, name, description, publisher, category, tags)
+        query: String,
+        /// Also query registry.modelcontextprotocol.io/v0.1/servers live
+        #[arg(long)]
+        live: bool,
+    },
+    /// Show detailed metadata for a single Hub entry
+    Show {
+        /// Hub entry ID
+        id: String,
+    },
+    /// Refresh the local cache from the official MCP Registry
+    Refresh,
+    /// Install and configure a Hub MCP server in 1 click (local npm by default)
+    Install(HubInstallArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HubInstallArgs {
+    /// Hub entry ID to install
+    pub id: String,
+    /// Override server name in config.toml (defaults to entry ID)
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Profile to add the server to (defaults to "default")
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Keep npx command without installing npm package locally
+    #[arg(long)]
+    pub npx: bool,
+    /// Non-secret environment variable override in KEY=VALUE form (repeatable)
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    /// Non-secret HTTP header override in KEY=VALUE form (repeatable)
+    #[arg(long = "header")]
+    pub header: Vec<String>,
+    /// Install the server in disabled state
+    #[arg(long)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -516,6 +631,253 @@ impl ApproveArgs {
             self.decision.into()
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AssetKindArg {
+    Skill,
+    Rule,
+    Command,
+    Agent,
+    File,
+}
+
+impl From<AssetKindArg> for AssetKind {
+    fn from(value: AssetKindArg) -> Self {
+        match value {
+            AssetKindArg::Skill => Self::Skill,
+            AssetKindArg::Rule => Self::Rule,
+            AssetKindArg::Command => Self::Command,
+            AssetKindArg::Agent => Self::Agent,
+            AssetKindArg::File => Self::File,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum AssetScopeArg {
+    #[default]
+    Global,
+    Project,
+}
+
+impl From<AssetScopeArg> for AssetScope {
+    fn from(value: AssetScopeArg) -> Self {
+        match value {
+            AssetScopeArg::Global => Self::Global,
+            AssetScopeArg::Project => Self::Project,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AssetCommands {
+    /// Encrypt and store a file or directory (such as a skill folder) in Vaulty
+    Add(AssetAddArgs),
+    /// Discover and import existing skills, rules, commands, and agents from local clients
+    Import(AssetImportArgs),
+    /// List assets stored in Vaulty
+    Ls(AssetLsArgs),
+    /// Inspect an asset's metadata, file tree, or file contents
+    Show(AssetShowArgs),
+    /// Check 3-way drift status across clients and projects
+    Status(AssetStatusArgs),
+    /// Deploy and synchronize assets to target clients and projects
+    Sync(AssetSyncArgs),
+    /// Pull local edits from a client or path back into Vaulty
+    Pull(AssetPullArgs),
+    /// Remove deployed asset files from clients while keeping the asset encrypted in Vaulty
+    Uninstall(AssetUninstallArgs),
+    /// Permanently delete an asset from Vaulty (optionally uninstalling it from clients first)
+    Rm(AssetRmArgs),
+    /// Enable an asset for synchronization
+    Enable {
+        /// Asset ID to enable
+        id: String,
+    },
+    /// Disable an asset (excluded from `sync`)
+    Disable {
+        /// Asset ID to disable
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct AssetAddArgs {
+    /// Unique asset identifier ([a-zA-Z0-9._-])
+    pub id: String,
+    /// Path to source file or directory
+    pub path: PathBuf,
+    /// Asset category (auto-detected if omitted)
+    #[arg(long, value_enum)]
+    pub kind: Option<AssetKindArg>,
+    /// Deployment scope (global or project)
+    #[arg(long, value_enum, default_value_t = AssetScopeArg::Global)]
+    pub scope: AssetScopeArg,
+    /// Restrict synchronization to specific client IDs (repeatable)
+    #[arg(long = "client")]
+    pub clients: Vec<String>,
+    /// Explicit destination file/directory paths (required for --kind file; repeatable)
+    #[arg(long = "target")]
+    pub targets: Vec<String>,
+    /// Registered project directories when --scope project (repeatable)
+    #[arg(long = "project")]
+    pub projects: Vec<PathBuf>,
+    /// Human-readable description
+    #[arg(long, default_value = "")]
+    pub description: String,
+    /// Freeform tags (repeatable)
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    /// Enforce 0600/0700 permissions on deployed files
+    #[arg(long)]
+    pub sensitive: bool,
+    /// Allow storing files containing potential plaintext secrets
+    #[arg(long)]
+    pub allow_secrets: bool,
+    /// Overwrite an existing asset with the same ID
+    #[arg(long)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetImportArgs {
+    /// Specific client IDs to scan (defaults to detected clients)
+    #[arg(long = "client")]
+    pub clients: Vec<String>,
+    /// Filter discovery to specific asset kinds (repeatable)
+    #[arg(long = "kind", value_enum)]
+    pub kinds: Vec<AssetKindArg>,
+    /// Scan a specific project directory instead of global client paths
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Preferred client ID when multiple clients hold divergent copies of the same asset
+    #[arg(long)]
+    pub prefer: Option<String>,
+    /// Preview discovered assets without modifying Vaulty
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip confirmation prompt
+    #[arg(short, long)]
+    pub yes: bool,
+    /// Allow importing files containing potential plaintext secrets
+    #[arg(long)]
+    pub allow_secrets: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetLsArgs {
+    /// Filter by asset kind
+    #[arg(long, value_enum)]
+    pub kind: Option<AssetKindArg>,
+    /// Filter by scope
+    #[arg(long, value_enum)]
+    pub scope: Option<AssetScopeArg>,
+    /// Filter by client ID
+    #[arg(long)]
+    pub client: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetShowArgs {
+    /// Asset ID to inspect
+    pub id: String,
+    /// Include the full list of files stored in the encrypted bundle
+    #[arg(long)]
+    pub files: bool,
+    /// Print the UTF-8 contents of a specific relative file path from the bundle
+    #[arg(long)]
+    pub cat: Option<String>,
+    /// Explicitly allow printing contents of a `sensitive = true` asset with --cat
+    #[arg(long)]
+    pub reveal_sensitive: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetStatusArgs {
+    /// Optional single asset ID to inspect
+    pub id: Option<String>,
+    /// Filter by asset kind
+    #[arg(long, value_enum)]
+    pub kind: Option<AssetKindArg>,
+    /// Filter by client ID
+    #[arg(long)]
+    pub client: Option<String>,
+    /// Inspect drift for a specific project directory
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetSyncArgs {
+    /// Optional single asset ID to synchronize (syncs all enabled assets if omitted)
+    pub id: Option<String>,
+    /// Filter by asset kind
+    #[arg(long, value_enum)]
+    pub kind: Option<AssetKindArg>,
+    /// Restrict sync to specific client IDs (repeatable)
+    #[arg(long = "client")]
+    pub clients: Vec<String>,
+    /// Synchronize into a specific project directory
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Synchronize across all registered projects in config.toml
+    #[arg(long)]
+    pub all_projects: bool,
+    /// Preview planned changes and diffs without modifying disk
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Overwrite LocalModified and Conflict destinations (after creating a backup)
+    #[arg(long)]
+    pub force: bool,
+    /// Remove unmanaged files inside deployed DirectoryTree destinations
+    #[arg(long)]
+    pub prune: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetPullArgs {
+    /// Asset ID to update from local disk
+    pub id: String,
+    /// Source client ID (e.g. `claude_code`) or local file/directory path
+    #[arg(long)]
+    pub from: String,
+    /// Project directory when pulling a project-scoped asset from a client
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Preview diff without updating Vaulty
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Allow pulling files containing potential plaintext secrets
+    #[arg(long)]
+    pub allow_secrets: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetUninstallArgs {
+    /// Asset ID to uninstall from clients
+    pub id: String,
+    /// Restrict uninstall to specific client IDs (repeatable)
+    #[arg(long = "client")]
+    pub clients: Vec<String>,
+    /// Uninstall from a specific project directory
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Preview targets to remove without modifying disk
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetRmArgs {
+    /// Asset ID to remove from Vaulty
+    pub id: String,
+    /// Also uninstall deployed copies from clients before deleting from Vaulty
+    #[arg(long)]
+    pub uninstall: bool,
+    /// Skip confirmation prompt
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 #[cfg(test)]
@@ -711,5 +1073,47 @@ mod tests {
         let status = Cli::try_parse_from(["vaulty", "status", "--json"]).unwrap();
         assert!(status.json);
         assert!(matches!(status.command, Some(Commands::Status)));
+    }
+
+    #[test]
+    fn parses_asset_and_skill_subcommands() {
+        let skill_add = Cli::try_parse_from([
+            "vaulty",
+            "skill",
+            "add",
+            "rust-pro",
+            "./skills/rust-pro",
+            "--client",
+            "claude_code",
+            "--client",
+            "cursor",
+            "--overwrite",
+        ])
+        .unwrap();
+        match skill_add.command {
+            Some(Commands::Skill {
+                action: AssetCommands::Add(args),
+            }) => {
+                assert_eq!(args.id, "rust-pro");
+                assert_eq!(args.clients, vec!["claude_code", "cursor"]);
+                assert!(args.overwrite);
+            }
+            other => panic!("expected Skill Add, got {other:?}"),
+        }
+
+        let asset_sync =
+            Cli::try_parse_from(["vaulty", "asset", "sync", "--dry-run", "--force", "--json"])
+                .unwrap();
+        assert!(asset_sync.json);
+        assert!(matches!(
+            asset_sync.command,
+            Some(Commands::Asset {
+                action: AssetCommands::Sync(AssetSyncArgs {
+                    dry_run: true,
+                    force: true,
+                    ..
+                })
+            })
+        ));
     }
 }

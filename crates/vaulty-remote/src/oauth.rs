@@ -1411,6 +1411,7 @@ mod tests {
                 headers: Default::default(),
                 lifecycle: Default::default(),
                 idle_timeout_secs: 300,
+                managed_npm: None,
             },
         );
         cfg.servers.insert(
@@ -1425,6 +1426,7 @@ mod tests {
                 headers: Default::default(),
                 lifecycle: Default::default(),
                 idle_timeout_secs: 300,
+                managed_npm: None,
             },
         );
         cfg.servers.insert(
@@ -1439,6 +1441,7 @@ mod tests {
                 headers: Default::default(),
                 lifecycle: Default::default(),
                 idle_timeout_secs: 300,
+                managed_npm: None,
             },
         );
         cfg.profiles.insert(
@@ -1451,6 +1454,7 @@ mod tests {
                 ],
                 expose_user_secrets: true,
                 tools: Default::default(),
+                assets: Vec::new(),
             },
         );
         cfg.profiles.insert(
@@ -1459,6 +1463,7 @@ mod tests {
                 servers: vec!["github".to_string()],
                 expose_user_secrets: false,
                 tools: Default::default(),
+                assets: Vec::new(),
             },
         );
         cfg
@@ -2113,6 +2118,7 @@ mod tests {
                 headers: Default::default(),
                 lifecycle: Default::default(),
                 idle_timeout_secs: 300,
+                managed_npm: None,
             },
         );
         cfg.profiles.insert(
@@ -2121,6 +2127,7 @@ mod tests {
                 servers: vec![xss_server.to_string(), "github".to_string()],
                 expose_user_secrets: true,
                 tools: Default::default(),
+                assets: Vec::new(),
             },
         );
 

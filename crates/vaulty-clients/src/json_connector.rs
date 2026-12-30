@@ -202,6 +202,7 @@ fn parse_json_server(name: &str, value: &Value, path: &Path) -> Result<ServerCon
         headers,
         lifecycle: LifecycleMode::Shared,
         idle_timeout_secs: 300,
+        managed_npm: None,
     })
 }
 
