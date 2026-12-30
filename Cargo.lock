@@ -3496,7 +3496,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vaulty-assets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3515,7 +3515,7 @@ dependencies = [
 
 [[package]]
 name = "vaulty-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3544,7 +3544,7 @@ dependencies = [
 
 [[package]]
 name = "vaulty-clients"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "vaulty-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "vaulty-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -3591,7 +3591,7 @@ dependencies = [
 
 [[package]]
 name = "vaulty-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "vaulty-vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
