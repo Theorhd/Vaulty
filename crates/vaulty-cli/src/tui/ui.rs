@@ -147,13 +147,9 @@ fn render_body(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
 fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(4)])
+        .constraints([Constraint::Length(4), Constraint::Min(4)])
         .split(area);
 
-    let cat_label = app
-        .hub_category
-        .map(crate::hub_catalog::HubCategory::label)
-        .unwrap_or("All");
     let trend_label = if app.hub_featured_only {
         "Top Trends"
     } else {
@@ -171,6 +167,11 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     } else {
         app.hub_search.clone()
     };
+    let skills_count = app
+        .hub_entries
+        .iter()
+        .filter(|e| e.category == crate::hub_catalog::HubCategory::Skills)
+        .count();
     let filter_line = Line::from(vec![
         Span::styled(" Search: ", HEADER_STYLE),
         Span::styled(
@@ -182,9 +183,31 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             },
         ),
         Span::raw(format!(
-            "   |   Category: {cat_label}   |   View: {trend_label}{refresh_label}"
+            "   |   View: {trend_label}{refresh_label}   |   [s] Skills ({skills_count})"
         )),
     ]);
+
+    let mut cat_spans: Vec<Span<'_>> = vec![Span::styled(" Categories: ", HEADER_STYLE)];
+    let all_style = if app.hub_category.is_none() {
+        SELECTED_STYLE
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    cat_spans.push(Span::styled(" All ", all_style));
+    cat_spans.push(Span::raw(" "));
+    for cat in crate::hub_catalog::HubCategory::ALL {
+        let style = if app.hub_category == Some(cat) {
+            SELECTED_STYLE
+        } else if cat == crate::hub_catalog::HubCategory::Skills {
+            Style::default().fg(Color::Magenta)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        cat_spans.push(Span::styled(format!(" {} ", cat.label()), style));
+        cat_spans.push(Span::raw(" "));
+    }
+    let category_line = Line::from(cat_spans);
+
     let filter_block = Block::default()
         .borders(Borders::ALL)
         .border_style(if app.hub_search_active {
@@ -192,8 +215,11 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         } else {
             BORDER_STYLE
         })
-        .title(" MCP Hub & Top Trends ");
-    frame.render_widget(Paragraph::new(filter_line).block(filter_block), outer[0]);
+        .title(" MCP & Skills Hub ");
+    frame.render_widget(
+        Paragraph::new(vec![filter_line, category_line]).block(filter_block),
+        outer[0],
+    );
 
     let direction = if area.width < 74 {
         Direction::Vertical
@@ -228,7 +254,9 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             .map(|entry| {
                 let star = if entry.featured { "★" } else { " " };
                 let installed = app.config.servers.contains_key(&entry.id);
-                let (status_label, status_color) = if installed {
+                let (status_label, status_color) = if entry.install.is_skill() {
+                    ("SKILL", Color::Magenta)
+                } else if installed {
                     ("INSTALLED", Color::Green)
                 } else if entry.has_required_inputs() {
                     ("KEYS REQ", Color::Yellow)
@@ -318,6 +346,10 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             }
             crate::hub_catalog::HubInstallSpec::RemoteHttp { url } => format!("http: {url}"),
             crate::hub_catalog::HubInstallSpec::RemoteSse { url } => format!("sse: {url}"),
+            crate::hub_catalog::HubInstallSpec::Skill { repo, skill } => match skill {
+                Some(s) if !s.trim().is_empty() => format!("npx skills add {repo} --skill {s}"),
+                _ => format!("npx skills add {repo}"),
+            },
         };
         lines.push(Line::from(vec![
             Span::styled("Install:  ", HEADER_STYLE),
@@ -354,7 +386,9 @@ fn render_hub_tab(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            if entry.has_inputs() {
+            if entry.install.is_skill() {
+                "[Enter/i] Install Skill (via npx skills add)"
+            } else if entry.has_inputs() {
                 "[Enter/i] Configure & Install (secrets stored encrypted)"
             } else {
                 "[Enter/i] 1-Click Install (local npm by default)"
@@ -1338,7 +1372,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 " [s] Start [x] Stop [c] Reload [d] Doctor [l/u] Lock/Unlock [?] Help"
             }
             TuiTab::Hub => {
-                " [Enter/i] Install [j/k] Select [/] Search [c] Category [t] Trends [r] Refresh [?] Help"
+                " [Enter/i] Install [j/k] Select [/] Search [s] Skills [c] Category [t] Trends [r] Refresh [?] Help"
             }
         }
     };
@@ -1734,13 +1768,14 @@ fn render_approval_modal(
     let secret_keys = if req.secret_keys.is_empty() {
         "(none)".to_string()
     } else {
-        req.secret_keys.join(", ")
+        crate::notify::sanitize_notification_text(&req.secret_keys.join(", "))
     };
 
     let args_preview =
         serde_json::to_string(&req.arguments_preview).unwrap_or_else(|_| "{}".to_string());
+    let sanitized_args = crate::notify::sanitize_notification_text(&args_preview);
     let max_args_chars = (popup.width as usize).saturating_mul(3).max(40);
-    let truncated_args = truncate_chars(&args_preview, max_args_chars);
+    let truncated_args = truncate_chars(&sanitized_args, max_args_chars);
 
     let title = if total_pending > 1 {
         format!(" APPROVAL REQUIRED (1 of {total_pending}) ")

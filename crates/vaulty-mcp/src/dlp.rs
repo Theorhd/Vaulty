@@ -3,7 +3,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
@@ -142,6 +142,51 @@ impl DlpRedactor {
                 &mut replacements,
             );
 
+            // Additional base64 alphabets/paddings, hex and JSON-escaped forms of the raw secret.
+            for (engine_kind, padded) in [(0u8, false), (1u8, true)] {
+                let enc = if engine_kind == 0 {
+                    encode_base64_into_zeroizing(&STANDARD_NO_PAD, raw.as_bytes(), padded)
+                } else {
+                    encode_base64_into_zeroizing(&URL_SAFE, raw.as_bytes(), padded)
+                };
+                push_variant(
+                    enc,
+                    3,
+                    &replacement,
+                    &mut seen,
+                    &mut patterns,
+                    &mut replacements,
+                );
+            }
+            let hex_lower = encode_hex_into_zeroizing(raw.as_bytes(), false);
+            let hex_upper = encode_hex_into_zeroizing(raw.as_bytes(), true);
+            for hx in [hex_lower, hex_upper] {
+                push_variant(
+                    hx,
+                    4,
+                    &replacement,
+                    &mut seen,
+                    &mut patterns,
+                    &mut replacements,
+                );
+            }
+            if let Ok(json_str) = serde_json::to_string(raw.as_str()) {
+                let json_str = Zeroizing::new(json_str);
+                if json_str.len() >= 2 {
+                    let inner = Zeroizing::new(json_str[1..json_str.len() - 1].to_string());
+                    if inner.as_str() != raw.as_str() {
+                        push_variant(
+                            inner,
+                            2,
+                            &replacement,
+                            &mut seen,
+                            &mut patterns,
+                            &mut replacements,
+                        );
+                    }
+                }
+            }
+
             // Base64 STANDARD & URL_SAFE_NO_PAD for compact (when compact has meaningful length)
             if compact.chars().count() >= 2 {
                 let b64_compact_std =
@@ -233,33 +278,60 @@ impl DlpRedactor {
 }
 
 fn is_image_block(block: &Value) -> bool {
-    match block.get("type").and_then(Value::as_str) {
-        Some("image") => true,
-        Some("resource") => block
-            .get("resource")
-            .and_then(|res| res.get("mimeType"))
+    let mime_is_image = |v: &Value| {
+        v.get("mimeType")
             .and_then(Value::as_str)
-            .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/")),
-        _ => false,
+            .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
+    };
+    match block.get("type").and_then(Value::as_str) {
+        Some("image" | "audio") => true,
+        Some("resource") => block.get("resource").is_some_and(mime_is_image),
+        // Bare `resources/read` entries: `{ uri, mimeType: "image/*", blob }`.
+        _ => block.get("blob").is_some() && mime_is_image(block),
     }
 }
 
-pub fn strip_image_blocks(value: &mut Value) -> usize {
-    let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) else {
+fn strip_images_recursive(value: &mut Value, depth: usize) -> usize {
+    if depth > 64 {
         return 0;
-    };
-
+    }
     let mut stripped = 0;
-    for block in content {
-        if is_image_block(block) {
-            *block = json!({
-                "type": "text",
-                "text": IMAGE_BLOCKED_NOTICE,
-            });
-            stripped += 1;
+    let replace = |block: &mut Value| {
+        *block = json!({
+            "type": "text",
+            "text": IMAGE_BLOCKED_NOTICE,
+        });
+    };
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if is_image_block(item) {
+                    replace(item);
+                    stripped += 1;
+                } else {
+                    stripped += strip_images_recursive(item, depth + 1);
+                }
+            }
         }
+        Value::Object(map) => {
+            for (_, child) in map.iter_mut() {
+                if is_image_block(child) {
+                    replace(child);
+                    stripped += 1;
+                } else {
+                    stripped += strip_images_recursive(child, depth + 1);
+                }
+            }
+        }
+        _ => {}
     }
     stripped
+}
+
+/// Replaces image/audio blocks anywhere in a result payload (`content`,
+/// `structuredContent`, `contents`, `messages`, ...) with a text notice.
+pub fn strip_image_blocks(value: &mut Value) -> usize {
+    strip_images_recursive(value, 0)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -312,6 +384,18 @@ fn encode_base64_into_zeroizing<E: Engine>(
     let cap = base64::encoded_len(bytes.len(), padded).unwrap_or(0);
     let mut out = Zeroizing::new(String::with_capacity(cap));
     engine.encode_string(bytes, &mut out);
+    out
+}
+
+fn encode_hex_into_zeroizing(bytes: &[u8], upper: bool) -> Zeroizing<String> {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let table = if upper { UPPER } else { LOWER };
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for b in bytes {
+        out.push(table[(b >> 4) as usize] as char);
+        out.push(table[(b & 0x0f) as usize] as char);
+    }
     out
 }
 

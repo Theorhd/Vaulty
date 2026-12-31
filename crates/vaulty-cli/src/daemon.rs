@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -11,7 +11,8 @@ use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use vaulty_core::config::{ApprovalMode, Config, TunnelDriverKind};
+use vaulty_assets::{AssetTargetStatus, DriftStatus};
+use vaulty_core::config::{ApprovalMode, AssetKind, Config, TunnelDriverKind};
 use vaulty_core::ipc::{
     is_valid_sha256_hex, CloudClientSummary, DaemonEvent, DaemonStatusSnapshot, IpcRequest,
     IpcResponse, LogEntryDto, PairingSessionDto, TunnelStatusSnapshot,
@@ -44,6 +45,7 @@ const MAX_LOG_ENTRIES: usize = 500;
 const MAX_AUDIT_LIMIT: usize = 1000;
 const MAX_BRIDGE_IN_FLIGHT: usize = 64;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const SKILL_SCAN_DISABLED_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const IPC_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_ABORT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -559,13 +561,21 @@ pub async fn start_daemon(
         events_tx,
         cancel_token.clone(),
     );
-    let sweep_task = spawn_idle_sweeper(Arc::clone(&hub), cancel_token.clone());
+    let sweep_task = spawn_idle_sweeper(Arc::clone(&state), cancel_token.clone());
+    let skill_scan_task = spawn_skill_drift_monitor(Arc::clone(&state), cancel_token.clone());
 
     state.emit_log("info", "daemon", format!("daemon listening on {endpoint}"));
 
     let accept_state = Arc::clone(&state);
     let task = tokio::spawn(async move {
-        run_accept_loop(listener, accept_state, relay_task, sweep_task).await
+        run_accept_loop(
+            listener,
+            accept_state,
+            relay_task,
+            sweep_task,
+            skill_scan_task,
+        )
+        .await
     });
 
     Ok(DaemonHandle { state, task })
@@ -924,17 +934,223 @@ fn spawn_event_relay(
     })
 }
 
-fn spawn_idle_sweeper(hub: Arc<McpHub>, cancel: CancellationToken) -> JoinHandle<()> {
+fn spawn_idle_sweeper(state: Arc<DaemonState>, cancel: CancellationToken) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
+        let mut was_unlocked = state.store.is_unlocked();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    hub.sweep_idle().await;
+                    let is_unlocked = state.store.is_unlocked();
+                    if was_unlocked && !is_unlocked {
+                        // Vault auto-locked autonomously: purge plaintext log redactor
+                        // and stop transports carrying resolved infra secrets.
+                        state.clear_log_redactor();
+                        state.hub.stop_servers_with_infra_secrets().await;
+                    }
+                    was_unlocked = is_unlocked;
+                    state.hub.sweep_idle().await;
                 }
+            }
+        }
+    })
+}
+
+fn short_sha(sha: &str) -> &str {
+    let end = sha.len().min(12);
+    &sha[..end]
+}
+
+fn process_skill_drift_results(
+    state: &DaemonState,
+    rows: &[AssetTargetStatus],
+    last_seen: &mut HashMap<(String, String), (DriftStatus, Option<String>)>,
+) -> bool {
+    let active_keys: HashSet<(String, String)> = rows
+        .iter()
+        .map(|r| (r.asset_id.clone(), r.target_key.clone()))
+        .collect();
+    last_seen.retain(|k, _| active_keys.contains(k));
+
+    let mut changed = false;
+    for row in rows {
+        let key = (row.asset_id.clone(), row.target_key.clone());
+        let current = (row.drift, row.disk_sha256.clone());
+        let prev = last_seen.get(&key).cloned();
+        if prev.as_ref() == Some(&current) {
+            continue;
+        }
+        changed = true;
+        let vault_short = short_sha(&row.vault_sha256);
+        let disk_short = row
+            .disk_sha256
+            .as_deref()
+            .map(short_sha)
+            .unwrap_or("missing");
+
+        match row.drift {
+            DriftStatus::LocalModified => {
+                state.emit_log(
+                    "warn",
+                    "skills",
+                    format!(
+                        "skill '{}' ({}) modified on disk at {} (vault_sha={}, disk_sha={})",
+                        row.asset_id,
+                        row.client_id,
+                        row.path.display(),
+                        vault_short,
+                        disk_short
+                    ),
+                );
+            }
+            DriftStatus::Conflict => {
+                state.emit_log(
+                    "warn",
+                    "skills",
+                    format!(
+                        "skill '{}' ({}) drift conflict at {} (vault_sha={}, disk_sha={})",
+                        row.asset_id,
+                        row.client_id,
+                        row.path.display(),
+                        vault_short,
+                        disk_short
+                    ),
+                );
+            }
+            DriftStatus::NotInstalled => {
+                let was_installed = prev
+                    .as_ref()
+                    .is_some_and(|(d, _)| *d != DriftStatus::NotInstalled);
+                let level = if was_installed { "warn" } else { "info" };
+                state.emit_log(
+                    level,
+                    "skills",
+                    format!(
+                        "skill '{}' ({}) not installed at {}",
+                        row.asset_id,
+                        row.client_id,
+                        row.path.display()
+                    ),
+                );
+            }
+            DriftStatus::Outdated => {
+                state.emit_log(
+                    "info",
+                    "skills",
+                    format!(
+                        "skill '{}' ({}) outdated on disk at {} (vault_sha={}, disk_sha={})",
+                        row.asset_id,
+                        row.client_id,
+                        row.path.display(),
+                        vault_short,
+                        disk_short
+                    ),
+                );
+            }
+            DriftStatus::InSync => {
+                if prev
+                    .as_ref()
+                    .is_some_and(|(d, _)| *d != DriftStatus::InSync)
+                {
+                    state.emit_log(
+                        "info",
+                        "skills",
+                        format!(
+                            "skill '{}' ({}) is back in sync at {}",
+                            row.asset_id,
+                            row.client_id,
+                            row.path.display()
+                        ),
+                    );
+                }
+            }
+        }
+        last_seen.insert(key, current);
+    }
+
+    changed
+}
+
+async fn run_skill_drift_scan_once(
+    state: &Arc<DaemonState>,
+    last_seen: &mut HashMap<(String, String), (DriftStatus, Option<String>)>,
+) -> usize {
+    if !state.store.is_unlocked() {
+        return 0;
+    }
+    let cfg = state.config.read().await.clone();
+    if cfg
+        .assets
+        .values()
+        .all(|asset| asset.kind != AssetKind::Skill)
+    {
+        if !last_seen.is_empty() {
+            last_seen.clear();
+            let _ = state.events_tx.send(DaemonEvent::AssetsChanged);
+        }
+        return 0;
+    }
+    let paths = state.paths.clone();
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        crate::asset_commands::exec_status(
+            &paths,
+            &cfg,
+            store.as_ref(),
+            None,
+            Some(AssetKind::Skill),
+            None,
+            None,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(rows)) => {
+            let count = rows.len();
+            if process_skill_drift_results(state, &rows, last_seen) {
+                let _ = state.events_tx.send(DaemonEvent::AssetsChanged);
+            }
+            count
+        }
+        Ok(Err(err)) => {
+            state.emit_log("warn", "skills", format!("skill drift scan failed: {err}"));
+            0
+        }
+        Err(err) => {
+            state.emit_log(
+                "warn",
+                "skills",
+                format!("skill drift scan task failed: {err}"),
+            );
+            0
+        }
+    }
+}
+
+fn spawn_skill_drift_monitor(state: Arc<DaemonState>, cancel: CancellationToken) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_seen: HashMap<(String, String), (DriftStatus, Option<String>)> =
+            HashMap::new();
+        loop {
+            let interval_secs = {
+                let cfg = state.config.read().await;
+                cfg.daemon.skill_scan_interval_secs
+            };
+            if interval_secs > 0 {
+                let _ = run_skill_drift_scan_once(&state, &mut last_seen).await;
+            }
+            let delay = if interval_secs > 0 {
+                Duration::from_secs(interval_secs)
+            } else {
+                SKILL_SCAN_DISABLED_POLL_INTERVAL
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     })
@@ -945,8 +1161,10 @@ async fn run_accept_loop(
     state: Arc<DaemonState>,
     relay_task: JoinHandle<()>,
     sweep_task: JoinHandle<()>,
+    skill_scan_task: JoinHandle<()>,
 ) -> anyhow::Result<()> {
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(128));
     let cancel = state.cancel_token.clone();
 
     loop {
@@ -956,8 +1174,14 @@ async fn run_accept_loop(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok(stream) => {
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            tracing::warn!("IPC connection rejected: concurrent connection cap reached");
+                            drop(stream);
+                            continue;
+                        };
                         let conn_state = Arc::clone(&state);
                         conn_tasks.spawn(async move {
+                            let _permit = permit;
                             handle_ipc_connection(stream, conn_state).await;
                         });
                     }
@@ -995,6 +1219,7 @@ async fn run_accept_loop(
 
     let _ = relay_task.await;
     let _ = sweep_task.await;
+    let _ = skill_scan_task.await;
     Ok(())
 }
 
@@ -3718,6 +3943,80 @@ mod tests {
             sse2_poll.is_err(),
             "token2 SSE stream must remain open when only token1 hash is revoked"
         );
+
+        handle.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skill_drift_monitor_logs_transitions_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let cancel = CancellationToken::new();
+        let handle = start_daemon(paths, None, None, cancel).await.unwrap();
+        let state = handle.state();
+
+        let make_row = |drift: DriftStatus, disk_sha: Option<&str>| AssetTargetStatus {
+            asset_id: "my-skill".into(),
+            kind: AssetKind::Skill,
+            target_key: "global::cursor".into(),
+            client_id: "cursor".into(),
+            display_name: "Cursor".into(),
+            scope: vaulty_core::config::AssetScope::Global,
+            project_root: None,
+            path: std::path::PathBuf::from("/tmp/skills/my-skill"),
+            strategy: vaulty_clients::InstallStrategy::DirectoryTree,
+            drift,
+            vault_sha256: "aaaaaaaaaaaaaaaa1111111111111111".into(),
+            state_sha256: Some("aaaaaaaaaaaaaaaa1111111111111111".into()),
+            disk_sha256: disk_sha.map(ToString::to_string),
+        };
+
+        let mut last_seen = HashMap::new();
+
+        // Initial LocalModified triggers warn log and changed=true.
+        let rows = vec![make_row(
+            DriftStatus::LocalModified,
+            Some("bbbbbbbbbbbbbbbb2222222222222222"),
+        )];
+        assert!(process_skill_drift_results(state, &rows, &mut last_seen));
+
+        // Identical subsequent scan is deduplicated.
+        assert!(!process_skill_drift_results(state, &rows, &mut last_seen));
+
+        // Different disk SHA while still LocalModified triggers a fresh warn.
+        let rows_v2 = vec![make_row(
+            DriftStatus::LocalModified,
+            Some("cccccccccccccccc3333333333333333"),
+        )];
+        assert!(process_skill_drift_results(state, &rows_v2, &mut last_seen));
+
+        // Returning to InSync logs recovery.
+        let rows_ok = vec![make_row(
+            DriftStatus::InSync,
+            Some("aaaaaaaaaaaaaaaa1111111111111111"),
+        )];
+        assert!(process_skill_drift_results(state, &rows_ok, &mut last_seen));
+
+        // Removing the asset clears stale state cleanly.
+        assert!(!process_skill_drift_results(state, &[], &mut last_seen));
+        assert!(last_seen.is_empty());
+
+        let logs: Vec<_> = state
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.source == "skills")
+            .cloned()
+            .collect();
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[0].level, "warn");
+        assert!(logs[0].message.contains("modified on disk"));
+        assert!(logs[0].message.contains("bbbbbbbbbbbb"));
+        assert_eq!(logs[1].level, "warn");
+        assert!(logs[1].message.contains("cccccccccccc"));
+        assert_eq!(logs[2].level, "info");
+        assert!(logs[2].message.contains("back in sync"));
 
         handle.shutdown_and_wait().await.unwrap();
     }

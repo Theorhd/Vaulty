@@ -11,6 +11,7 @@ use crate::CoreError;
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -56,6 +57,7 @@ fn default_profiles() -> BTreeMap<String, ProfileConfig> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     #[serde(default = "default_host")]
     pub host: String,
@@ -65,6 +67,8 @@ pub struct DaemonConfig {
     pub approval_timeout_secs: u64,
     #[serde(default = "default_auto_lock")]
     pub auto_lock_secs: u64,
+    #[serde(default = "default_skill_scan_interval")]
+    pub skill_scan_interval_secs: u64,
     #[serde(default = "default_log_level")]
     pub log_level: String,
 }
@@ -76,6 +80,7 @@ impl Default for DaemonConfig {
             port: default_port(),
             approval_timeout_secs: default_approval_timeout(),
             auto_lock_secs: default_auto_lock(),
+            skill_scan_interval_secs: default_skill_scan_interval(),
             log_level: default_log_level(),
         }
     }
@@ -97,6 +102,10 @@ fn default_auto_lock() -> u64 {
     900
 }
 
+fn default_skill_scan_interval() -> u64 {
+    300
+}
+
 fn default_log_level() -> String {
     "info".to_string()
 }
@@ -112,7 +121,8 @@ pub enum TunnelDriverKind {
     External,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TunnelConfig {
     #[serde(default)]
     pub driver: TunnelDriverKind,
@@ -122,6 +132,50 @@ pub struct TunnelConfig {
     pub public_url: String,
     #[serde(default)]
     pub cloudflare_token: Option<String>,
+}
+
+impl std::fmt::Debug for TunnelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelConfig")
+            .field("driver", &self.driver)
+            .field("profile", &self.profile)
+            .field("public_url", &self.public_url)
+            .field(
+                "cloudflare_token",
+                &self.cloudflare_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+fn redact_map(map: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+    map.iter()
+        .map(|(k, v)| {
+            let shown = if v.starts_with("secret://infra/") {
+                v.as_str()
+            } else {
+                "[REDACTED]"
+            };
+            (k.as_str(), shown)
+        })
+        .collect()
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("enabled", &self.enabled)
+            .field("transport", &self.transport)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &redact_map(&self.env))
+            .field("url", &self.url)
+            .field("headers", &redact_map(&self.headers))
+            .field("lifecycle", &self.lifecycle)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("managed_npm", &self.managed_npm)
+            .finish()
+    }
 }
 
 impl Default for TunnelConfig {
@@ -179,7 +233,7 @@ pub struct ManagedNpmConfig {
     pub server_args: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -211,6 +265,7 @@ fn default_idle_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
     #[serde(default)]
     pub servers: Vec<String>,
@@ -243,6 +298,7 @@ pub enum ApprovalMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UserSecretPolicy {
     #[serde(default)]
     pub description: String,
@@ -353,6 +409,7 @@ impl AssetScope {
 
 /// Non-sensitive metadata for an encrypted asset stored under `<config_dir>/assets/<id>.vasset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssetConfig {
     pub kind: AssetKind,
     #[serde(default)]
@@ -450,6 +507,9 @@ impl Config {
 
         for (name, server) in &self.servers {
             if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.chars().any(char::is_control)
                 || name == "vaulty"
                 || name.contains(':')
                 || name.contains("__")
@@ -485,7 +545,10 @@ impl Config {
                 }
                 TransportKind::Http | TransportKind::Sse => {
                     let url = server.url.as_deref().unwrap_or("").trim();
-                    if !url.starts_with("http://") && !url.starts_with("https://") {
+                    if (!url.starts_with("http://") && !url.starts_with("https://"))
+                        || url.len() <= "http://".len()
+                        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
                         return Err(CoreError::ConfigValidation(format!(
                             "remote server '{name}' requires an http:// or https:// 'url'"
                         )));
@@ -501,6 +564,9 @@ impl Config {
 
         for (profile_name, profile) in &self.profiles {
             if profile_name.is_empty()
+                || profile_name == "."
+                || profile_name == ".."
+                || profile_name.chars().any(char::is_control)
                 || profile_name.contains('/')
                 || profile_name.contains('\\')
                 || profile_name.chars().any(char::is_whitespace)

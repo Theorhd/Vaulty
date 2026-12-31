@@ -82,10 +82,36 @@ pub fn seal_with_passphrase(
     payload: &VaultPayload,
     passphrase: &str,
 ) -> Result<Vec<u8>, VaultError> {
+    let (sealed, _, _) = seal_with_passphrase_and_key(payload, passphrase)?;
+    Ok(sealed)
+}
+
+/// Sealed passphrase envelope together with the derived Argon2id `(salt, key)` for write caching.
+pub type PassphraseSealed = (Vec<u8>, [u8; 16], Zeroizing<[u8; 32]>);
+
+/// Decrypted passphrase payload together with the derived Argon2id `(salt, key)` for write caching.
+pub type PassphraseOpened = (VaultPayload, [u8; 16], Zeroizing<[u8; 32]>);
+
+/// Derives an Argon2id key with a fresh random salt, seals `payload`, and returns `(sealed, salt, key)`
+/// so callers can reuse the derived key with fresh random XChaCha20-Poly1305 nonces on subsequent writes.
+pub fn seal_with_passphrase_and_key(
+    payload: &VaultPayload,
+    passphrase: &str,
+) -> Result<PassphraseSealed, VaultError> {
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
     let key = derive_key_argon2id(passphrase, &salt)?;
-    seal_internal(payload, KdfMode::Argon2idPassphrase, salt, &key)
+    let sealed = seal_internal(payload, KdfMode::Argon2idPassphrase, salt, &key)?;
+    Ok((sealed, salt, key))
+}
+
+/// Re-seals a passphrase-mode payload using a previously derived `(salt, key)` and a fresh random nonce.
+pub fn seal_with_passphrase_key(
+    payload: &VaultPayload,
+    salt: [u8; 16],
+    key: &[u8; 32],
+) -> Result<Vec<u8>, VaultError> {
+    seal_internal(payload, KdfMode::Argon2idPassphrase, salt, key)
 }
 
 fn seal_internal(
@@ -180,6 +206,15 @@ pub fn open_with_dek(bytes: &[u8], dek: &[u8; 32]) -> Result<VaultPayload, Vault
 }
 
 pub fn open_with_passphrase(bytes: &[u8], passphrase: &str) -> Result<VaultPayload, VaultError> {
+    let (payload, _, _) = open_with_passphrase_and_key(bytes, passphrase)?;
+    Ok(payload)
+}
+
+/// Opens a passphrase-mode envelope and returns `(payload, salt, key)` for safe write-path key caching.
+pub fn open_with_passphrase_and_key(
+    bytes: &[u8],
+    passphrase: &str,
+) -> Result<PassphraseOpened, VaultError> {
     let parsed = parse_header(bytes)?;
     if parsed.mode != KdfMode::Argon2idPassphrase {
         return Err(VaultError::InvalidEnvelope(
@@ -187,7 +222,8 @@ pub fn open_with_passphrase(bytes: &[u8], passphrase: &str) -> Result<VaultPaylo
         ));
     }
     let key = derive_key_argon2id(passphrase, &parsed.salt)?;
-    decrypt_payload(&key, &parsed.nonce, parsed.header, parsed.ciphertext)
+    let payload = decrypt_payload(&key, &parsed.nonce, parsed.header, parsed.ciphertext)?;
+    Ok((payload, parsed.salt, key))
 }
 
 fn decrypt_payload(

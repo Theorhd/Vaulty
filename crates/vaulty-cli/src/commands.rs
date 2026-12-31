@@ -1774,6 +1774,7 @@ async fn handle_hub_install_cli(paths: &VaultyPaths, args: HubInstallArgs) -> an
             .env_vars
             .iter()
             .any(|spec| spec.name == k && spec.is_secret)
+            || (vaulty_clients::is_sensitive_key(&k) && !v.starts_with("secret://infra/"))
         {
             bail!(
                 "refusing secret env var '{k}' as a CLI argument; omit --env {k}=... to enter it via masked prompt"
@@ -1788,6 +1789,7 @@ async fn handle_hub_install_cli(paths: &VaultyPaths, args: HubInstallArgs) -> an
             .headers
             .iter()
             .any(|spec| spec.name == k && spec.is_secret)
+            || (vaulty_clients::is_sensitive_key(&k) && !v.starts_with("secret://infra/"))
         {
             bail!(
                 "refusing secret header '{k}' as a CLI argument; omit --header {k}=... to enter it via masked prompt"
@@ -1890,12 +1892,182 @@ async fn handle_hub_install_cli(paths: &VaultyPaths, args: HubInstallArgs) -> an
 ///
 /// Secrets are ALWAYS stored encrypted in the `infra` namespace and referenced as
 /// `secret://infra/<key>` in `config.toml`. Rolls back secrets and local npm dirs on failure.
+fn find_installed_skill_dir(skill: Option<&str>, entry_id: &str) -> Option<std::path::PathBuf> {
+    let mut names: Vec<String> = Vec::new();
+    if let Some(s) = skill.map(str::trim).filter(|s| !s.is_empty()) {
+        names.push(s.to_string());
+    }
+    let trimmed_id = entry_id.strip_prefix("skill-").unwrap_or(entry_id);
+    if !names.iter().any(|n| n == trimmed_id) {
+        names.push(trimmed_id.to_string());
+    }
+    if !names.iter().any(|n| n == entry_id) {
+        names.push(entry_id.to_string());
+    }
+
+    names.retain(|n| vaulty_core::config::is_valid_asset_id(n));
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+    {
+        roots.push(home.join(".agents/skills"));
+        roots.push(home.join(".claude/skills"));
+        roots.push(home.join(".cursor/skills"));
+        roots.push(home.join(".gemini/config/skills"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join(".agents/skills"));
+        roots.push(cwd.join(".claude/skills"));
+        roots.push(cwd.join(".cursor/skills"));
+        roots.push(cwd.join(".gemini/config/skills"));
+    }
+
+    for root in roots {
+        for name in &names {
+            let candidate = root.join(name);
+            if candidate.join("SKILL.md").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) async fn install_hub_entry_silent(
     paths: &VaultyPaths,
     entry: &HubEntry,
     opts: HubInstallOptions,
     allow_offline_vault: bool,
 ) -> anyhow::Result<String> {
+    if let HubInstallSpec::Skill {
+        ref repo,
+        ref skill,
+    } = entry.install
+    {
+        if !crate::hub_catalog::is_safe_skill_repo(repo) {
+            bail!("refusing to install skill: invalid repository '{repo}' (expected owner/repo)");
+        }
+        if let Some(s) = skill.as_deref().filter(|s| !s.trim().is_empty()) {
+            if !vaulty_core::config::is_valid_asset_id(s) {
+                bail!("refusing to install skill: invalid skill name '{s}'");
+            }
+        }
+        let enriched_path =
+            vaulty_mcp::transport::build_enriched_path(std::env::var("PATH").ok().as_deref());
+        let npx_bin = crate::doctor::resolve_executable("npx", &enriched_path)
+            .unwrap_or_else(|| std::path::PathBuf::from("npx"));
+        let skills_pkg =
+            std::env::var("VAULTY_SKILLS_PACKAGE").unwrap_or_else(|_| "skills".to_string());
+        if !crate::hub_catalog::is_safe_package_identifier(&skills_pkg) {
+            bail!("invalid VAULTY_SKILLS_PACKAGE value");
+        }
+        let mut cmd = tokio::process::Command::new(npx_bin);
+        cmd.arg("-y")
+            .arg(&skills_pkg)
+            .arg("add")
+            .arg("--")
+            .arg(repo);
+        if let Some(s) = skill.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--skill").arg(s);
+        }
+        cmd.arg("-y")
+            .env("PATH", &enriched_path)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(300), cmd.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("`npx skills add` timed out after 300s"))?
+            .context("failed to run `npx skills add` (is Node.js/npx installed?)")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "skill install failed for '{}' ({}): {}",
+                entry.name,
+                repo,
+                stderr.trim()
+            );
+        }
+
+        let target = skill
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("{repo} ({s})"))
+            .unwrap_or_else(|| repo.clone());
+
+        // Automatically import the installed skill directory into Vaulty Assets when found.
+        let skill_dir = find_installed_skill_dir(skill.as_deref(), &entry.id);
+        if let Some(dir) = skill_dir {
+            let asset_id = crate::hub_catalog::sanitize_server_id(
+                skill
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&entry.id),
+            );
+            let req = IpcRequest::AddAsset {
+                id: asset_id.clone(),
+                source_path: dir.to_string_lossy().into_owned(),
+                kind: Some(vaulty_core::config::AssetKind::Skill),
+                scope: vaulty_core::config::AssetScope::Global,
+                clients: Vec::new(),
+                targets: Vec::new(),
+                projects: Vec::new(),
+                description: entry.description.clone(),
+                tags: entry.tags.clone(),
+                sensitive: false,
+                allow_secrets: false,
+                overwrite: false,
+            };
+            let import_res: anyhow::Result<()> = match try_send_ipc(paths, &req).await {
+                Ok(Some(IpcResponse::Ok { .. })) => Ok(()),
+                Ok(Some(IpcResponse::Error { code, message })) => {
+                    Err(anyhow::anyhow!("{code}: {message}"))
+                }
+                Ok(None) if allow_offline_vault => {
+                    let store = ensure_unlocked_vault_for_write(paths, false)?;
+                    let mut cfg = load_or_default_config(paths)?;
+                    crate::asset_commands::exec_add_asset(
+                        paths,
+                        &mut cfg,
+                        store.as_ref(),
+                        &asset_id,
+                        &dir,
+                        Some(vaulty_core::config::AssetKind::Skill),
+                        vaulty_core::config::AssetScope::Global,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        entry.description.clone(),
+                        entry.tags.clone(),
+                        false,
+                        false,
+                        false,
+                    )
+                    .map(|_| ())
+                }
+                Ok(None) => Err(anyhow::anyhow!(
+                    "daemon offline; unlock vault or run `vaulty asset import`"
+                )),
+                Err(e) => Err(e),
+            };
+            return match import_res {
+                Ok(()) => Ok(format!(
+                    "Installed skill '{}' from {target} and imported into Assets as '{asset_id}'.",
+                    entry.name
+                )),
+                Err(err) => Ok(format!(
+                    "Installed skill '{}' from {target} (Assets import skipped: {err}).",
+                    entry.name
+                )),
+            };
+        }
+
+        return Ok(format!(
+            "Installed skill '{}' from {target} (no SKILL.md dir found to auto-import into Assets).",
+            entry.name
+        ));
+    }
+
     let mut cfg = load_or_default_config(paths)?;
     let server_name = opts
         .name

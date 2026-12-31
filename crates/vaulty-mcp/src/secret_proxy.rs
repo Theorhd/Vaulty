@@ -163,6 +163,15 @@ impl JsonlAuditSink {
             }
         }
 
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write audit log through symlink",
+                ));
+            }
+        }
+
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]

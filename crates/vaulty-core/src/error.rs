@@ -14,7 +14,7 @@ pub enum CoreError {
     },
 
     #[error("failed to parse config TOML: {0}")]
-    ConfigParse(#[from] toml::de::Error),
+    ConfigParse(String),
 
     #[error("failed to serialize config TOML: {0}")]
     ConfigSerialize(#[from] toml::ser::Error),
@@ -24,4 +24,12 @@ pub enum CoreError {
 
     #[error("unsupported config version {found} (supported: {supported})")]
     UnsupportedConfigVersion { found: u32, supported: u32 },
+}
+
+impl From<toml::de::Error> for CoreError {
+    /// Keeps only the parser message: the full `Display` of `toml::de::Error`
+    /// echoes the offending source line, which may contain secrets.
+    fn from(err: toml::de::Error) -> Self {
+        Self::ConfigParse(err.message().to_string())
+    }
 }

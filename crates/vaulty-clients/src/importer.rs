@@ -43,7 +43,29 @@ pub fn is_sensitive_key(name: &str) -> bool {
             | "SECRET"
             | "TOKEN"
             | "PASSWORD"
+            | "PASSPHRASE"
+            | "PASSWD"
+            | "PWD"
+            | "JWT"
+            | "DSN"
+            | "PAT"
+            | "OAUTH"
+            | "SESSION_ID"
+            | "WEBHOOK_URL"
     ) {
+        return true;
+    }
+    if [
+        "APIKEY",
+        "AUTHTOKEN",
+        "CLIENTSECRET",
+        "ACCESSTOKEN",
+        "PASSPHRASE",
+        "PRIVATEKEY",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+    {
         return true;
     }
 

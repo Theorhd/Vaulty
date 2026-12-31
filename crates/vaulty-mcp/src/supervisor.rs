@@ -185,9 +185,19 @@ async fn fetch_paginated<T: DeserializeOwned>(
     field_name: &str,
     tolerate_method_not_found: bool,
 ) -> Result<Vec<T>, McpError> {
+    const MAX_PAGES: usize = 100;
+    const MAX_ITEMS: usize = 10_000;
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pages = 0usize;
     loop {
+        pages += 1;
+        if pages > MAX_PAGES {
+            return Err(McpError::Protocol(format!(
+                "{method} pagination exceeded {MAX_PAGES} pages"
+            )));
+        }
         let params = cursor.as_ref().map(|c| serde_json::json!({ "cursor": c }));
         let res = match transport.request(method, params.as_ref()).await {
             Ok(val) => val,
@@ -196,18 +206,31 @@ async fn fetch_paginated<T: DeserializeOwned>(
             }
             Err(err) => return Err(err),
         };
-        let items_val = res.get(field_name).cloned().ok_or_else(|| {
+        let mut res = res;
+        let items_val = res.get_mut(field_name).map(std::mem::take).ok_or_else(|| {
             McpError::Protocol(format!("{method} response missing '{field_name}'"))
         })?;
         let page: Vec<T> = serde_json::from_value(items_val)
             .map_err(|e| McpError::Protocol(format!("invalid entry in {method}: {e}")))?;
         items.extend(page);
+        if items.len() > MAX_ITEMS {
+            return Err(McpError::Protocol(format!(
+                "{method} returned more than {MAX_ITEMS} entries"
+            )));
+        }
         match res
             .get("nextCursor")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            Some(next) => cursor = Some(next.to_string()),
+            Some(next) => {
+                if !seen_cursors.insert(next.to_string()) {
+                    return Err(McpError::Protocol(format!(
+                        "{method} pagination cursor cycle detected"
+                    )));
+                }
+                cursor = Some(next.to_string());
+            }
             None => break,
         }
     }
@@ -712,6 +735,7 @@ impl UpstreamSupervisor {
                 tokio::time::sleep_until(retry_at).await;
             }
         }
+        self.check_circuit_breaker(server_id)?;
 
         if self.current_epochs(server_id, session_id) != (srv_epoch, sess_epoch) {
             return Err(McpError::UpstreamUnavailable {

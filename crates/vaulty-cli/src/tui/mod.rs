@@ -541,26 +541,32 @@ async fn handle_action(
             Some(RefreshScope::Secrets)
         }
         TuiAction::DeleteSecret { namespace, key } => {
-            let res = send_toast_action(
-                endpoint,
-                &IpcRequest::DeleteSecret {
-                    namespace: namespace.clone(),
-                    key: key.clone(),
-                },
-                format!("Deleted {namespace} secret '{key}'"),
-                msg_tx,
-                RefreshScope::Secrets,
-            )
-            .await;
-            if namespace == "user" {
-                let k_clone = key;
-                let _ = mutate_config_silent(paths, move |cfg| {
-                    cfg.user_secrets.remove(&k_clone);
-                    Ok(())
-                })
-                .await;
+            let req = IpcRequest::DeleteSecret {
+                namespace: namespace.clone(),
+                key: key.clone(),
+            };
+            match ipc_request_with_timeout(endpoint, &req, IPC_LONG_TIMEOUT).await {
+                Ok(IpcResponse::Ok { .. }) => {
+                    if namespace == "user" {
+                        let k_clone = key.clone();
+                        let _ = mutate_config_silent(paths, move |cfg| {
+                            cfg.user_secrets.remove(&k_clone);
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    send_toast(msg_tx, format!("Deleted {namespace} secret '{key}'"), false).await;
+                    Some(RefreshScope::Secrets)
+                }
+                Ok(IpcResponse::Error { code, message }) => {
+                    send_toast(msg_tx, format!("{code}: {message}"), true).await;
+                    Some(RefreshScope::Secrets)
+                }
+                Err(err) => {
+                    send_toast(msg_tx, err, true).await;
+                    None
+                }
             }
-            res
         }
         TuiAction::LockVault => {
             send_toast_action(

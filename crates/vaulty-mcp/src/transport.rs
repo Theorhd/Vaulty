@@ -13,7 +13,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
@@ -431,8 +431,29 @@ fn parse_server_url(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| McpError::Transport(format!("server '{server_id}' missing url")))?;
     let resolved = resolve_infra_string(store, raw)?;
-    reqwest::Url::parse(resolved.as_str())
-        .map_err(|e| McpError::Transport(format!("invalid url for server '{server_id}': {e}")))
+    let url = reqwest::Url::parse(resolved.as_str())
+        .map_err(|e| McpError::Transport(format!("invalid url for server '{server_id}': {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(McpError::Transport(format!(
+            "invalid url for server '{server_id}': scheme must be http or https"
+        )));
+    }
+    let blocked = match url
+        .host_str()
+        .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+    {
+        Some(std::net::IpAddr::V4(ip)) => ip.is_link_local() || ip.is_unspecified(),
+        Some(std::net::IpAddr::V6(ip)) => {
+            (ip.segments()[0] & 0xffc0) == 0xfe80 || ip.is_unspecified()
+        }
+        None => false,
+    };
+    if blocked {
+        return Err(McpError::Transport(format!(
+            "invalid url for server '{server_id}': link-local / metadata addresses are not allowed"
+        )));
+    }
+    Ok(url)
 }
 
 fn validate_redirect(
@@ -476,6 +497,7 @@ fn build_http_redirect_policy() -> reqwest::redirect::Policy {
 fn build_http_client(server_id: &str) -> Result<reqwest::Client, McpError> {
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
         .redirect(build_http_redirect_policy())
         .build()
         .map_err(|e| {
@@ -495,7 +517,147 @@ struct SseDecoder {
     buf: Vec<u8>,
     event_type: Option<String>,
     data_lines: Vec<String>,
+    data_bytes: usize,
 }
+
+/// Maximum time to wait for an upstream reply before failing the request.
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Maximum idle time on an HTTP/SSE body read.
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Removes a pending request entry when the awaiting future completes or is cancelled.
+struct PendingGuard<'a> {
+    pending: &'a PendingMap,
+    id: i64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.pending).remove(&self.id);
+    }
+}
+
+/// Returns `true` for environment variables that are safe and necessary to pass to stdio upstreams.
+fn is_inherited_env_var(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+    ];
+    let upper = name.to_ascii_uppercase();
+    EXACT.contains(&upper.as_str())
+        || upper.starts_with("LC_")
+        || upper.starts_with("XDG_")
+        || upper.starts_with("VAULTY_HOME")
+}
+
+/// Maximum size of a single stdout JSON-RPC line from a stdio upstream.
+const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of a single stderr line kept for logging.
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+/// Maximum size of a successful HTTP/SSE response body.
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of an error body echoed in diagnostics.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Maximum number of SSE events buffered before the `endpoint` event.
+const MAX_PRE_ENDPOINT_EVENTS: usize = 256;
+
+/// Reads one `\n`-terminated line into `buf`, keeping at most `max` bytes.
+///
+/// Returns `Ok(None)` on EOF, `Ok(Some(truncated))` otherwise. When a line is
+/// longer than `max`, the remainder is discarded and `truncated` is `true`.
+async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    let mut truncated = false;
+    loop {
+        let (consumed, done) = {
+            let avail = reader.fill_buf().await?;
+            if avail.is_empty() {
+                return Ok(if buf.is_empty() && !truncated {
+                    None
+                } else {
+                    Some(truncated)
+                });
+            }
+            let (take, found) = match avail.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (avail.len(), false),
+            };
+            let room = max.saturating_sub(buf.len());
+            if take > room {
+                truncated = true;
+            }
+            buf.extend_from_slice(&avail[..take.min(room)]);
+            (take, found)
+        };
+        reader.consume(consumed);
+        if done {
+            return Ok(Some(truncated));
+        }
+    }
+}
+
+/// Reads a response body, failing if it exceeds `max` bytes.
+async fn read_body_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len().saturating_add(chunk.len()) > max {
+            return Err(format!("response body exceeds {max} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Reads (at most `MAX_ERROR_BODY_BYTES` of) an error body for diagnostics.
+async fn read_error_body(mut resp: reqwest::Response) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let room = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if out.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Maximum size of a single buffered SSE line / accumulated event payload.
+const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 impl SseDecoder {
     fn new() -> Self {
@@ -503,10 +665,16 @@ impl SseDecoder {
             buf: Vec::new(),
             event_type: None,
             data_lines: Vec::new(),
+            data_bytes: 0,
         }
     }
 
     fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, McpError> {
+        if self.buf.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+            return Err(McpError::Protocol(
+                "SSE line exceeds maximum buffered size".into(),
+            ));
+        }
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
@@ -517,6 +685,9 @@ impl SseDecoder {
                 .map_err(|e| McpError::Protocol(format!("invalid UTF-8 in SSE stream: {e}")))?;
             if let Some(ev) = self.process_line(line) {
                 events.push(ev);
+            }
+            if self.data_bytes > MAX_SSE_BUFFER_BYTES {
+                return Err(McpError::Protocol("SSE event exceeds maximum size".into()));
             }
         }
         Ok(events)
@@ -551,6 +722,7 @@ impl SseDecoder {
                 self.event_type = Some(value.to_string());
             }
             "data" => {
+                self.data_bytes = self.data_bytes.saturating_add(value.len());
                 self.data_lines.push(value.to_string());
             }
             _ => {}
@@ -565,6 +737,7 @@ impl SseDecoder {
         }
         let data = self.data_lines.join("\n");
         self.data_lines.clear();
+        self.data_bytes = 0;
         Some(SseEvent { event, data })
     }
 }
@@ -577,6 +750,7 @@ pub struct StdioTransport {
     alive: Arc<AtomicBool>,
     next_id: AtomicI64,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
+    redactor: Arc<DlpRedactor>,
 }
 
 impl fmt::Debug for StdioTransport {
@@ -632,6 +806,17 @@ impl StdioTransport {
 
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(resolved_args.iter().map(|s| s.as_str()));
+        if std::env::var_os("VAULTY_STDIO_INHERIT_ENV").is_none() {
+            // Do not leak the daemon's environment (tokens, cloud credentials, ...)
+            // to third-party MCP servers: pass an explicit allowlist only.
+            cmd.env_clear();
+            for (key, value) in std::env::vars_os() {
+                let Some(name) = key.to_str() else { continue };
+                if is_inherited_env_var(name) {
+                    cmd.env(&key, value);
+                }
+            }
+        }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -658,6 +843,7 @@ impl StdioTransport {
         drop(resolved_args);
         drop(resolved_env);
 
+        let struct_redactor = Arc::clone(&redactor);
         let stdin = child.stdin.take().ok_or_else(|| {
             McpError::Transport(format!("stdio server '{server_id}' did not expose stdin"))
         })?;
@@ -680,10 +866,19 @@ impl StdioTransport {
             let stdin_reply = Arc::clone(&stdin_arc);
             let roots_reply = Arc::clone(&roots_arc);
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
+                let mut reader = BufReader::new(stdout);
+                let mut line_buf: Vec<u8> = Vec::new();
+                let reply_slots = Arc::new(tokio::sync::Semaphore::new(32));
                 let reason = loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) => {
+                    line_buf.clear();
+                    match read_line_capped(&mut reader, &mut line_buf, MAX_STDIO_LINE_BYTES).await {
+                        Ok(Some(true)) => {
+                            break "upstream stdout line exceeds maximum size".to_string();
+                        }
+                        Ok(Some(false)) => {
+                            let line = String::from_utf8_lossy(&line_buf)
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string();
                             if line.trim().is_empty() {
                                 continue;
                             }
@@ -702,7 +897,17 @@ impl StdioTransport {
                                         Ok(payload) => {
                                             let stdin_tx = Arc::clone(&stdin_reply);
                                             let srv = server_id.clone();
+                                            let Ok(permit) =
+                                                Arc::clone(&reply_slots).try_acquire_owned()
+                                            else {
+                                                tracing::warn!(
+                                                    server = %server_id,
+                                                    "dropping upstream request: too many pending replies"
+                                                );
+                                                continue;
+                                            };
                                             tokio::spawn(async move {
+                                                let _permit = permit;
                                                 if let Err(err) =
                                                     write_stdin_bytes(&stdin_tx, &srv, payload)
                                                         .await
@@ -751,9 +956,9 @@ impl StdioTransport {
                 let mut buf = Vec::new();
                 loop {
                     buf.clear();
-                    match reader.read_until(b'\n', &mut buf).await {
-                        Ok(0) => break,
-                        Ok(_) => {
+                    match read_line_capped(&mut reader, &mut buf, MAX_STDERR_LINE_BYTES).await {
+                        Ok(None) => break,
+                        Ok(Some(_)) => {
                             let trimmed = buf.strip_suffix(b"\n").unwrap_or(&buf);
                             let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
                             let raw_line = String::from_utf8_lossy(trimmed);
@@ -786,6 +991,7 @@ impl StdioTransport {
             alive,
             next_id: AtomicI64::new(1),
             tasks: StdMutex::new(vec![stdout_task, stderr_task]),
+            redactor: struct_redactor,
         })
     }
 
@@ -823,11 +1029,21 @@ impl UpstreamTransport for StdioTransport {
             return Err(err);
         }
 
-        match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(McpError::UpstreamUnavailable {
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
+        match tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(res)) => {
+                res.map_err(|e| crate::secret_proxy::redact_mcp_error(&self.redactor, e))
+            }
+            Ok(Err(_)) => Err(McpError::UpstreamUnavailable {
                 server: self.server_id.clone(),
                 message: "upstream stdio closed before replying".to_string(),
+            }),
+            Err(_) => Err(McpError::UpstreamUnavailable {
+                server: self.server_id.clone(),
+                message: "upstream request timed out".to_string(),
             }),
         }
     }
@@ -845,8 +1061,9 @@ impl UpstreamTransport for StdioTransport {
 
     async fn shutdown(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut stdin_guard) =
+            tokio::time::timeout(Duration::from_secs(2), self.stdin.lock()).await
         {
-            let mut stdin_guard = self.stdin.lock().await;
             stdin_guard.take();
         }
         if let Some(mut child) = self.child.lock().await.take() {
@@ -854,6 +1071,15 @@ impl UpstreamTransport for StdioTransport {
                 .await
                 .is_err()
             {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    // The child leads its own process group: kill grandchildren too.
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", "--", &format!("-{pid}")])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
@@ -1004,7 +1230,7 @@ impl UpstreamTransport for StreamableHttpTransport {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body(resp).await;
             let redacted = self.redactor.redact_str(&body);
             return Err(McpError::Transport(format!(
                 "HTTP {status} from '{}': {redacted}",
@@ -1044,12 +1270,14 @@ impl UpstreamTransport for StreamableHttpTransport {
             )));
         }
 
-        let bytes = resp.bytes().await.map_err(|e| {
-            McpError::Transport(self.redactor.redact_str(&format!(
-                "failed reading HTTP body from '{}': {e}",
-                self.server_id
-            )))
-        })?;
+        let bytes = read_body_capped(resp, MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                McpError::Transport(self.redactor.redact_str(&format!(
+                    "failed reading HTTP body from '{}': {e}",
+                    self.server_id
+                )))
+            })?;
         let rpc: JsonRpcResponse = serde_json::from_slice(&bytes).map_err(|e| {
             McpError::Protocol(self.redactor.redact_str(&format!(
                 "invalid JSON-RPC response from '{}': {e}",
@@ -1103,7 +1331,7 @@ impl UpstreamTransport for StreamableHttpTransport {
         ) {
             Ok(())
         } else {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body(resp).await;
             let redacted = self.redactor.redact_str(&body);
             Err(McpError::Transport(format!(
                 "HTTP notification to '{}' returned {status}: {redacted}",
@@ -1132,6 +1360,15 @@ pub struct LegacySseTransport {
     alive: Arc<AtomicBool>,
     next_id: AtomicI64,
     reader_task: StdMutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for LegacySseTransport {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(handle) = lock_unpoisoned(&self.reader_task).take() {
+            handle.abort();
+        }
+    }
 }
 
 impl fmt::Debug for LegacySseTransport {
@@ -1207,10 +1444,8 @@ impl LegacySseTransport {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = tokio::time::timeout_at(deadline, resp.text())
+            let body = tokio::time::timeout_at(deadline, read_error_body(resp))
                 .await
-                .ok()
-                .and_then(Result::ok)
                 .unwrap_or_default();
             let redacted = redactor.redact_str(&body);
             return Err(McpError::Transport(format!(
@@ -1318,7 +1553,7 @@ impl LegacySseTransport {
         if status.is_success() {
             Ok(())
         } else {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body(resp).await;
             let redacted = self.redactor.redact_str(&body);
             Err(McpError::Transport(format!(
                 "SSE POST to '{}' returned {status}: {redacted}",
@@ -1356,6 +1591,11 @@ async fn wait_for_endpoint_event(
             if discovered.is_none() && ev.event.as_deref() == Some("endpoint") {
                 discovered = Some(resolve_endpoint_url(base_url, &ev.data)?);
             } else {
+                if buffered_events.len() >= MAX_PRE_ENDPOINT_EVENTS {
+                    return Err(McpError::Protocol(format!(
+                        "SSE stream for '{server_id}' sent too many events before 'endpoint'"
+                    )));
+                }
                 buffered_events.push(ev);
             }
         }
@@ -1435,11 +1675,21 @@ impl UpstreamTransport for LegacySseTransport {
             return Err(err);
         }
 
-        match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(McpError::UpstreamUnavailable {
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
+        match tokio::time::timeout(UPSTREAM_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(res)) => {
+                res.map_err(|e| crate::secret_proxy::redact_mcp_error(&self.redactor, e))
+            }
+            Ok(Err(_)) => Err(McpError::UpstreamUnavailable {
                 server: self.server_id.clone(),
                 message: "Legacy SSE stream closed before replying".to_string(),
+            }),
+            Err(_) => Err(McpError::UpstreamUnavailable {
+                server: self.server_id.clone(),
+                message: "upstream request timed out".to_string(),
             }),
         }
     }

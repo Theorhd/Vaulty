@@ -118,13 +118,7 @@ impl fmt::Debug for AssetBundle {
     }
 }
 
-impl Drop for AssetBundle {
-    fn drop(&mut self) {
-        for entry in &mut self.entries {
-            entry.content_b64.zeroize();
-        }
-    }
-}
+// `BundleFileEntry::drop` already zeroizes each entry's `content_b64`.
 
 impl AssetBundle {
     /// Builds a validated, deterministically sorted and hashed bundle.
@@ -311,9 +305,18 @@ impl AssetBundle {
         allow_secrets: bool,
     ) -> Result<Self, AssetError> {
         let meta = fs::symlink_metadata(source)?;
+        if meta.file_type().is_symlink() {
+            return Err(AssetError::SymlinkEscape(source.to_path_buf()));
+        }
         let bundle = if meta.is_dir() {
             read_directory_bundle(source)?
         } else {
+            if !meta.is_file() || meta.len() > MAX_BUNDLE_BYTES as u64 {
+                return Err(AssetError::BundleTooLarge {
+                    limit_bytes: MAX_BUNDLE_BYTES,
+                    actual_bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                });
+            }
             let bytes = fs::read(source)?;
             if bytes.len() > MAX_BUNDLE_BYTES {
                 return Err(AssetError::BundleTooLarge {
@@ -603,6 +606,14 @@ pub fn open_asset_bundle(
     Ok(bundle)
 }
 
+fn ensure_valid_asset_id(asset_id: &str) -> Result<(), AssetError> {
+    if vaulty_core::config::is_valid_asset_id(asset_id) {
+        Ok(())
+    } else {
+        Err(AssetError::InvalidAssetId(asset_id.to_string()))
+    }
+}
+
 /// Encrypts and atomically saves `<config_dir>/assets/<asset_id>.vasset` with `0600` permissions.
 pub fn save_asset_blob(
     paths: &VaultyPaths,
@@ -610,6 +621,7 @@ pub fn save_asset_blob(
     bundle: &AssetBundle,
     store: &dyn SecretStore,
 ) -> Result<(), AssetError> {
+    ensure_valid_asset_id(asset_id)?;
     create_dir_secure(&paths.assets_dir())?;
     let master_key = store.get_or_create_asset_master_key()?;
     let sealed = seal_asset_bundle(asset_id, bundle, &master_key)?;
@@ -623,9 +635,19 @@ pub fn load_asset_blob(
     asset_id: &str,
     store: &dyn SecretStore,
 ) -> Result<AssetBundle, AssetError> {
+    ensure_valid_asset_id(asset_id)?;
     let blob_path = paths.asset_blob_file(asset_id);
-    if !blob_path.exists() {
-        return Err(AssetError::AssetNotFound(asset_id.to_string()));
+    let meta = match fs::symlink_metadata(&blob_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AssetError::AssetNotFound(asset_id.to_string()));
+        }
+        Err(e) => return Err(AssetError::Io(e)),
+    };
+    if !meta.is_file() || meta.len() > (MAX_BUNDLE_BYTES as u64) * 2 + 4096 {
+        return Err(AssetError::InvalidEnvelope(
+            "asset blob is not a regular file or exceeds size limit".into(),
+        ));
     }
     let master_key = store
         .get_asset_master_key()?
@@ -636,6 +658,7 @@ pub fn load_asset_blob(
 
 /// Deletes `<config_dir>/assets/<asset_id>.vasset` if present.
 pub fn delete_asset_blob(paths: &VaultyPaths, asset_id: &str) -> Result<bool, AssetError> {
+    ensure_valid_asset_id(asset_id)?;
     let blob_path = paths.asset_blob_file(asset_id);
     match fs::remove_file(&blob_path) {
         Ok(()) => Ok(true),
