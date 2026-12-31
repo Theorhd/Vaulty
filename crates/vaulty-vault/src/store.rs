@@ -11,8 +11,8 @@ use vaulty_core::CoreError;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
-    open_with_dek, open_with_passphrase, peek_kdf_mode, seal_with_dek, seal_with_passphrase,
-    KdfMode, VaultPayload,
+    open_with_dek, open_with_passphrase_and_key, peek_kdf_mode, seal_with_dek,
+    seal_with_passphrase_and_key, seal_with_passphrase_key, KdfMode, VaultPayload,
 };
 use crate::keyring_backend::{generate_random_32, MasterKeyProvider};
 use crate::VaultError;
@@ -205,7 +205,10 @@ fn extract_or_init_seed(payload: &mut VaultPayload) -> Result<Zeroizing<[u8; 32]
 
 enum UnlockSecret {
     Dek(Zeroizing<[u8; 32]>),
-    Passphrase(Zeroizing<String>),
+    DerivedPassphrase {
+        salt: [u8; 16],
+        key: Zeroizing<[u8; 32]>,
+    },
 }
 
 struct UnlockedState {
@@ -292,12 +295,12 @@ impl FileVaultStore {
 
     pub fn init_passphrase(&self, passphrase: &str) -> Result<(), VaultError> {
         let payload = VaultPayload::default();
-        let sealed = seal_with_passphrase(&payload, passphrase)?;
+        let (sealed, salt, key) = seal_with_passphrase_and_key(&payload, passphrase)?;
         write_atomic_secure(&self.path, &sealed)?;
         let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
         *guard = Some(UnlockedState {
             payload,
-            secret: UnlockSecret::Passphrase(Zeroizing::new(passphrase.to_string())),
+            secret: UnlockSecret::DerivedPassphrase { salt, key },
             last_activity: Instant::now(),
         });
         Ok(())
@@ -339,11 +342,11 @@ impl FileVaultStore {
 
     pub fn unlock_passphrase(&self, passphrase: &str) -> Result<(), VaultError> {
         let raw = self.read_vault_file()?;
-        let payload = open_with_passphrase(&raw, passphrase)?;
+        let (payload, salt, key) = open_with_passphrase_and_key(&raw, passphrase)?;
         let mut guard = self.state.write().map_err(|_| VaultError::Locked)?;
         *guard = Some(UnlockedState {
             payload,
-            secret: UnlockSecret::Passphrase(Zeroizing::new(passphrase.to_string())),
+            secret: UnlockSecret::DerivedPassphrase { salt, key },
             last_activity: Instant::now(),
         });
         Ok(())
@@ -367,7 +370,9 @@ impl FileVaultStore {
     fn persist(path: &Path, unlocked: &UnlockedState) -> Result<(), VaultError> {
         let sealed = match &unlocked.secret {
             UnlockSecret::Dek(dek) => seal_with_dek(&unlocked.payload, dek)?,
-            UnlockSecret::Passphrase(pass) => seal_with_passphrase(&unlocked.payload, pass)?,
+            UnlockSecret::DerivedPassphrase { salt, key } => {
+                seal_with_passphrase_key(&unlocked.payload, *salt, key)?
+            }
         };
         write_atomic_secure(path, &sealed)?;
         Ok(())
@@ -454,15 +459,26 @@ impl SecretStore for FileVaultStore {
     }
 
     fn get_oauth_signing_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
-        let guard = self.state.read().map_err(|_| VaultError::Locked)?;
-        let unlocked = guard.as_ref().ok_or(VaultError::Locked)?;
-        let timeout = self.auto_lock.read().ok().and_then(|g| *g);
-        if let Some(limit) = timeout {
-            if unlocked.last_activity.elapsed() >= limit {
-                return Err(VaultError::Locked);
+        let (expired, res) = {
+            let guard = self.state.read().map_err(|_| VaultError::Locked)?;
+            let unlocked = guard.as_ref().ok_or(VaultError::Locked)?;
+            let timeout = self.auto_lock.read().ok().and_then(|g| *g);
+            if let Some(limit) = timeout {
+                if unlocked.last_activity.elapsed() >= limit {
+                    (true, Err(VaultError::Locked))
+                } else {
+                    (false, extract_seed(&unlocked.payload))
+                }
+            } else {
+                (false, extract_seed(&unlocked.payload))
+            }
+        };
+        if expired {
+            if let Ok(mut guard) = self.state.write() {
+                self.check_auto_lock(&mut guard);
             }
         }
-        extract_seed(&unlocked.payload)
+        res
     }
 
     fn get_or_create_oauth_signing_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
@@ -484,15 +500,32 @@ impl SecretStore for FileVaultStore {
     }
 
     fn get_asset_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
-        let guard = self.state.read().map_err(|_| VaultError::Locked)?;
-        let unlocked = guard.as_ref().ok_or(VaultError::Locked)?;
-        let timeout = self.auto_lock.read().ok().and_then(|g| *g);
-        if let Some(limit) = timeout {
-            if unlocked.last_activity.elapsed() >= limit {
-                return Err(VaultError::Locked);
+        let (expired, res) = {
+            let guard = self.state.read().map_err(|_| VaultError::Locked)?;
+            let unlocked = guard.as_ref().ok_or(VaultError::Locked)?;
+            let timeout = self.auto_lock.read().ok().and_then(|g| *g);
+            if let Some(limit) = timeout {
+                if unlocked.last_activity.elapsed() >= limit {
+                    (true, Err(VaultError::Locked))
+                } else {
+                    (
+                        false,
+                        extract_key_32(&unlocked.payload.asset_master_key_b64, "asset master key"),
+                    )
+                }
+            } else {
+                (
+                    false,
+                    extract_key_32(&unlocked.payload.asset_master_key_b64, "asset master key"),
+                )
+            }
+        };
+        if expired {
+            if let Ok(mut guard) = self.state.write() {
+                self.check_auto_lock(&mut guard);
             }
         }
-        extract_key_32(&unlocked.payload.asset_master_key_b64, "asset master key")
+        res
     }
 
     fn get_or_create_asset_master_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {

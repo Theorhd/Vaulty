@@ -1426,9 +1426,32 @@ async fn handle_batch_rpc(
         );
     };
 
-    let mut responses = Vec::new();
+    let mut responses = Vec::with_capacity(parsed_requests.len());
+    let batch_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     for rpc_req in parsed_requests.into_iter().flatten() {
-        responses.push(state.oauth.hub.handle_request(&ctx, rpc_req).await);
+        if state
+            .sessions
+            .validate_and_touch(&ctx.session_id, auth, &ctx.view)
+            .0
+            .is_none()
+        {
+            return session_not_found_response();
+        }
+        match tokio::time::timeout_at(
+            batch_deadline,
+            state.oauth.hub.handle_request(&ctx, rpc_req),
+        )
+        .await
+        {
+            Ok(resp) => responses.push(resp),
+            Err(_) => {
+                return json_rpc_error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    RPC_ERR_INVALID_REQUEST,
+                    "JSON-RPC batch timed out",
+                );
+            }
+        }
     }
 
     no_store_response((StatusCode::OK, Json(responses)).into_response())

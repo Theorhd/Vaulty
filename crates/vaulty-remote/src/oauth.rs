@@ -597,6 +597,16 @@ async fn authorize_get(
 
     let now = unix_now();
     let csrf_nonce = generate_random_hex(32);
+    if let Some(ref st) = query.state {
+        if st.len() > 1024 {
+            return map_authorize_error(
+                RemoteError::BadRequest(
+                    "state parameter exceeds maximum length (1024 bytes)".into(),
+                ),
+                None,
+            );
+        }
+    }
     let csrf_nonce_hash = sha256_hex(csrf_nonce.as_str());
     let cookie_token = generate_random_hex(32);
     let cookie_token_hash = sha256_hex(cookie_token.as_str());
@@ -1256,7 +1266,7 @@ fn handle_authorization_code_grant(svc: &OAuthService, params: TokenRequest) -> 
                 .vault
                 .get_or_create_oauth_signing_seed()
                 .map_err(RemoteError::Vault)?;
-            let (jwt, _, _) = issue_access_token_with_epoch(
+            let (jwt, jti, exp) = issue_access_token_with_epoch(
                 &seed,
                 &base,
                 &base,
@@ -1265,7 +1275,7 @@ fn handle_authorization_code_grant(svc: &OAuthService, params: TokenRequest) -> 
                 ACCESS_TOKEN_TTL_SECS,
                 epoch,
             )?;
-            Ok((jwt, String::new(), 0))
+            Ok((jwt, jti, exp))
         },
     ) {
         Ok((jwt, _, _)) => jwt,
@@ -1302,7 +1312,7 @@ fn handle_refresh_token_grant(svc: &OAuthService, params: TokenRequest) -> Respo
                 .vault
                 .get_or_create_oauth_signing_seed()
                 .map_err(RemoteError::Vault)?;
-            let (jwt, _, _) = issue_access_token_with_epoch(
+            let (jwt, jti, exp) = issue_access_token_with_epoch(
                 &seed,
                 &base,
                 &base,
@@ -1311,7 +1321,7 @@ fn handle_refresh_token_grant(svc: &OAuthService, params: TokenRequest) -> Respo
                 ACCESS_TOKEN_TTL_SECS,
                 epoch,
             )?;
-            Ok((jwt, String::new(), 0))
+            Ok((jwt, jti, exp))
         },
     ) {
         Ok((_, _, jwt, _, _)) => jwt,

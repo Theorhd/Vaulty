@@ -55,7 +55,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release --bin vaulty
+        run: cargo build --release --locked --bin vaulty

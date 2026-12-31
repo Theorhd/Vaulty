@@ -611,20 +611,23 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn copy_path_recursive(src: &Path, dst: &Path, sensitive: bool) -> Result<(), AssetError> {
-    if src.is_dir() {
-        if sensitive {
-            create_dir_secure(dst)?;
-        } else {
-            fs::create_dir_all(dst)?;
-        }
+fn copy_path_recursive(src: &Path, dst: &Path, _sensitive: bool) -> Result<(), AssetError> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        // Never follow symlinks into backups.
+        return Ok(());
+    }
+    // Backups may contain private material: always use restrictive permissions.
+    let sensitive = true;
+    if meta.is_dir() {
+        create_dir_secure(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
             copy_path_recursive(&child_src, &child_dst, sensitive)?;
         }
-    } else if src.is_file() {
+    } else if meta.is_file() {
         let bytes = fs::read(src)?;
         write_file_atomic_with_perms(dst, &bytes, false, sensitive)?;
     }
@@ -745,6 +748,7 @@ fn deploy_bundle_to_target(
             for entry in &bundle.entries {
                 validate_rel_path(&entry.rel_path)?;
                 let dest = target.path.join(&entry.rel_path);
+                ensure_no_symlink_between(&target.path, &dest)?;
                 let bytes = entry.decode_bytes()?;
                 write_file_atomic_with_perms(&dest, &bytes, entry.executable, sensitive)?;
                 managed_files.insert(entry.rel_path.clone(), entry.sha256.clone());
@@ -772,6 +776,26 @@ fn deploy_bundle_to_target(
     Ok(managed_files)
 }
 
+/// Rejects `dest` if any existing component between `root` and `dest` is a symlink.
+fn ensure_no_symlink_between(root: &Path, dest: &Path) -> Result<(), AssetError> {
+    let rel = dest
+        .strip_prefix(root)
+        .map_err(|_| AssetError::PathTraversal(dest.display().to_string()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(AssetError::SymlinkEscape(cur));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(AssetError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
 fn prune_unmanaged_files(
     root: &Path,
     current: &Path,
@@ -780,12 +804,25 @@ fn prune_unmanaged_files(
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            // Never traverse symlinks; remove the link itself only if unmanaged.
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_posix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !keep.contains(&rel_posix) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        } else if ft.is_dir() {
             prune_unmanaged_files(root, &path, keep)?;
             if fs::read_dir(&path)?.next().is_none() {
                 let _ = fs::remove_dir(&path);
             }
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
                 let rel_posix = rel
                     .components()
@@ -817,6 +854,7 @@ pub fn sync_assets(
         }
     }
 
+    let mut state_dirty = false;
     let mut report = SyncExecutionReport {
         dry_run: opts.dry_run,
         created: 0,
@@ -933,12 +971,7 @@ pub fn sync_assets(
                                     managed_files,
                                     synced_at_unix: unix_now_secs(),
                                 });
-                                if let Err(e) = state.save_to(&paths.assets_state_file()) {
-                                    report.errors.push(format!(
-                                        "{asset_id} ({}): failed to save sync state: {e}",
-                                        target.client_id
-                                    ));
-                                }
+                                state_dirty = true;
                                 if action == SyncAction::Create {
                                     report.created += 1;
                                 } else {
@@ -966,6 +999,14 @@ pub fn sync_assets(
                 diff_preview,
                 backup_path,
             });
+        }
+    }
+
+    if state_dirty {
+        if let Err(e) = state.save_to(&paths.assets_state_file()) {
+            report
+                .errors
+                .push(format!("failed to save sync state: {e}"));
         }
     }
 

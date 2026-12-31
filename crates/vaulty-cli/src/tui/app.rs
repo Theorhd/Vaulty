@@ -1574,6 +1574,17 @@ impl AppState {
                 self.set_toast(format!("Hub category: {label}"), false);
                 None
             }
+            KeyCode::Char('s') => {
+                self.hub_category = if self.hub_category == Some(HubCategory::Skills) {
+                    None
+                } else {
+                    Some(HubCategory::Skills)
+                };
+                self.selected_hub = 0;
+                let label = self.hub_category.map(HubCategory::label).unwrap_or("All");
+                self.set_toast(format!("Hub category: {label}"), false);
+                None
+            }
             KeyCode::Char('t') => {
                 self.hub_featured_only = !self.hub_featured_only;
                 self.selected_hub = 0;

@@ -179,6 +179,14 @@ impl IpcListener {
             }
 
             let lock_path = socket_lock_path(&socket_path);
+            if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(IpcError::Protocol(format!(
+                        "refusing symlink lock file at {}",
+                        lock_path.display()
+                    )));
+                }
+            }
             let lock_file = OpenOptions::new()
                 .create(true)
                 .read(true)

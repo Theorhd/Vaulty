@@ -6,7 +6,12 @@
     "publisher": "Anthropic / MCP",
     "category": "filesystem",
     "description": "Read, write, search, and manage local files within explicitly allowed directories.",
-    "tags": ["files", "local", "official", "io"],
+    "tags": [
+      "files",
+      "local",
+      "official",
+      "io"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
     "version": null,
     "source": "curated",
@@ -15,7 +20,9 @@
     "install": {
       "type": "npm",
       "package": "@modelcontextprotocol/server-filesystem",
-      "args": ["."]
+      "args": [
+        "."
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -27,7 +34,12 @@
     "publisher": "Microsoft",
     "category": "browser",
     "description": "Browser automation via structured accessibility snapshots for reliable web navigation, testing, and scraping.",
-    "tags": ["browser", "automation", "testing", "web"],
+    "tags": [
+      "browser",
+      "automation",
+      "testing",
+      "web"
+    ],
     "homepage": "https://github.com/microsoft/playwright-mcp",
     "version": null,
     "source": "curated",
@@ -48,7 +60,12 @@
     "publisher": "Upstash",
     "category": "docs",
     "description": "Up-to-date, version-specific documentation and code examples for libraries and frameworks.",
-    "tags": ["docs", "documentation", "libraries", "coding"],
+    "tags": [
+      "docs",
+      "documentation",
+      "libraries",
+      "coding"
+    ],
     "homepage": "https://github.com/upstash/context7",
     "version": null,
     "source": "curated",
@@ -68,29 +85,33 @@
     "name": "GitHub",
     "publisher": "GitHub",
     "category": "dev",
-    "description": "Manage repositories, pull requests, issues, code search, and GitHub Actions workflows.",
-    "tags": ["git", "prs", "issues", "official"],
+    "description": "Official remote GitHub MCP to manage repositories, pull requests, issues, code search, and GitHub Actions workflows.",
+    "tags": [
+      "git",
+      "prs",
+      "issues",
+      "official",
+      "remote"
+    ],
     "homepage": "https://github.com/github/github-mcp-server",
     "version": null,
     "source": "curated",
     "featured": true,
     "trend_rank": 4,
     "install": {
-      "type": "npm",
-      "package": "@modelcontextprotocol/server-github",
-      "args": []
+      "type": "remote_http",
+      "url": "https://api.githubcopilot.com/mcp/"
     },
-    "env_vars": [
+    "env_vars": [],
+    "headers": [
       {
-        "name": "GITHUB_PERSONAL_ACCESS_TOKEN",
-        "description": "GitHub Personal Access Token (repo/read scope)",
-        "required": true,
+        "name": "Authorization",
+        "description": "Bearer token (GitHub PAT, optional if OAuth is used)",
+        "required": false,
         "is_secret": true,
-        "default_value": null,
         "secret_key_hint": "github_token"
       }
-    ],
-    "headers": []
+    ]
   },
   {
     "id": "sequential-thinking",
@@ -99,7 +120,11 @@
     "publisher": "Anthropic / MCP",
     "category": "memory",
     "description": "Dynamic and reflective problem-solving through structured step-by-step thought sequences.",
-    "tags": ["reasoning", "planning", "official"],
+    "tags": [
+      "reasoning",
+      "planning",
+      "official"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
     "version": null,
     "source": "curated",
@@ -120,7 +145,11 @@
     "publisher": "Anthropic / MCP",
     "category": "memory",
     "description": "Persistent knowledge graph memory across conversations using local entities and relations.",
-    "tags": ["memory", "knowledge-graph", "official"],
+    "tags": [
+      "memory",
+      "knowledge-graph",
+      "official"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
     "version": null,
     "source": "curated",
@@ -141,7 +170,12 @@
     "publisher": "Anthropic / MCP",
     "category": "search",
     "description": "Fetch web pages and convert HTML into clean Markdown for efficient LLM reading.",
-    "tags": ["web", "http", "markdown", "official"],
+    "tags": [
+      "web",
+      "http",
+      "markdown",
+      "official"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
     "version": null,
     "source": "curated",
@@ -150,7 +184,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["mcp-server-fetch"]
+      "args": [
+        "mcp-server-fetch"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -162,7 +198,11 @@
     "publisher": "Brave",
     "category": "search",
     "description": "Fast web and local search backed by Brave's independent search index.",
-    "tags": ["search", "web", "local"],
+    "tags": [
+      "search",
+      "web",
+      "local"
+    ],
     "homepage": "https://github.com/brave/brave-search-mcp-server",
     "version": null,
     "source": "curated",
@@ -192,7 +232,11 @@
     "publisher": "Anthropic / MCP",
     "category": "database",
     "description": "Inspect PostgreSQL schemas and run read-only SQL queries safely.",
-    "tags": ["sql", "database", "postgres"],
+    "tags": [
+      "sql",
+      "database",
+      "postgres"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/postgres",
     "version": null,
     "source": "curated",
@@ -222,7 +266,12 @@
     "publisher": "Supabase",
     "category": "database",
     "description": "Manage Supabase projects, Postgres schemas, Edge Functions, migrations, and logs.",
-    "tags": ["postgres", "baas", "migrations", "cloud"],
+    "tags": [
+      "postgres",
+      "baas",
+      "migrations",
+      "cloud"
+    ],
     "homepage": "https://github.com/supabase-community/supabase-mcp",
     "version": null,
     "source": "curated",
@@ -252,7 +301,12 @@
     "publisher": "Notion",
     "category": "productivity",
     "description": "Search, read, create, and update Notion pages, databases, and comments.",
-    "tags": ["docs", "wiki", "notes", "official"],
+    "tags": [
+      "docs",
+      "wiki",
+      "notes",
+      "official"
+    ],
     "homepage": "https://github.com/makenotion/notion-mcp-server",
     "version": null,
     "source": "curated",
@@ -282,7 +336,11 @@
     "publisher": "Linear",
     "category": "productivity",
     "description": "Query and manage Linear issues, cycles, projects, and team workflows.",
-    "tags": ["issues", "roadmap", "project-management"],
+    "tags": [
+      "issues",
+      "roadmap",
+      "project-management"
+    ],
     "homepage": "https://linear.app/docs/mcp",
     "version": null,
     "source": "curated",
@@ -310,7 +368,11 @@
     "publisher": "Slack / MCP",
     "category": "productivity",
     "description": "List channels, read thread history, react, and post messages inside Slack workspaces.",
-    "tags": ["chat", "team", "messaging"],
+    "tags": [
+      "chat",
+      "team",
+      "messaging"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/slack",
     "version": null,
     "source": "curated",
@@ -348,7 +410,11 @@
     "publisher": "Sentry",
     "category": "cloud",
     "description": "Investigate production errors, stack traces, releases, and performance issues in Sentry.",
-    "tags": ["observability", "errors", "debugging"],
+    "tags": [
+      "observability",
+      "errors",
+      "debugging"
+    ],
     "homepage": "https://github.com/getsentry/sentry-mcp",
     "version": null,
     "source": "curated",
@@ -378,7 +444,12 @@
     "publisher": "Cloudflare",
     "category": "cloud",
     "description": "Manage Cloudflare Workers, KV, R2, D1, DNS records, and observability logs.",
-    "tags": ["workers", "edge", "dns", "cloud"],
+    "tags": [
+      "workers",
+      "edge",
+      "dns",
+      "cloud"
+    ],
     "homepage": "https://github.com/cloudflare/mcp-server-cloudflare",
     "version": null,
     "source": "curated",
@@ -387,7 +458,9 @@
     "install": {
       "type": "npm",
       "package": "@cloudflare/mcp-server-cloudflare",
-      "args": ["run"]
+      "args": [
+        "run"
+      ]
     },
     "env_vars": [
       {
@@ -408,7 +481,12 @@
     "publisher": "Stripe",
     "category": "cloud",
     "description": "Inspect customers, products, prices, invoices, and payment intents via Stripe's API.",
-    "tags": ["payments", "billing", "fintech", "official"],
+    "tags": [
+      "payments",
+      "billing",
+      "fintech",
+      "official"
+    ],
     "homepage": "https://github.com/stripe/agent-toolkit",
     "version": null,
     "source": "curated",
@@ -417,7 +495,9 @@
     "install": {
       "type": "npm",
       "package": "@stripe/mcp",
-      "args": ["--tools=all"]
+      "args": [
+        "--tools=all"
+      ]
     },
     "env_vars": [
       {
@@ -438,7 +518,11 @@
     "publisher": "Tavily",
     "category": "search",
     "description": "AI-optimized real-time web search and content extraction designed for agents.",
-    "tags": ["search", "research", "rag"],
+    "tags": [
+      "search",
+      "research",
+      "rag"
+    ],
     "homepage": "https://github.com/tavily-ai/tavily-mcp",
     "version": null,
     "source": "curated",
@@ -468,7 +552,11 @@
     "publisher": "Exa",
     "category": "search",
     "description": "Neural web search, company research, and clean code/documentation discovery.",
-    "tags": ["search", "semantic", "research"],
+    "tags": [
+      "search",
+      "semantic",
+      "research"
+    ],
     "homepage": "https://github.com/exa-labs/exa-mcp-server",
     "version": null,
     "source": "curated",
@@ -498,7 +586,11 @@
     "publisher": "MCP Community",
     "category": "browser",
     "description": "Headless Chromium automation for screenshots, console inspection, and DOM interaction.",
-    "tags": ["browser", "chromium", "screenshots"],
+    "tags": [
+      "browser",
+      "chromium",
+      "screenshots"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/puppeteer",
     "version": null,
     "source": "curated",
@@ -519,7 +611,11 @@
     "publisher": "Firecrawl",
     "category": "browser",
     "description": "Crawl, scrape, and convert entire websites into clean LLM-ready Markdown and structured JSON.",
-    "tags": ["scraping", "crawl", "markdown"],
+    "tags": [
+      "scraping",
+      "crawl",
+      "markdown"
+    ],
     "homepage": "https://github.com/mendableai/firecrawl-mcp-server",
     "version": null,
     "source": "curated",
@@ -549,7 +645,12 @@
     "publisher": "Anthropic / MCP",
     "category": "dev",
     "description": "Inspect local Git repositories: status, diffs, commits, branches, and logs.",
-    "tags": ["git", "vcs", "local", "official"],
+    "tags": [
+      "git",
+      "vcs",
+      "local",
+      "official"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
     "version": null,
     "source": "curated",
@@ -558,7 +659,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["mcp-server-git"]
+      "args": [
+        "mcp-server-git"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -570,7 +673,11 @@
     "publisher": "Anthropic / MCP",
     "category": "database",
     "description": "Interact with local SQLite databases, inspect schemas, and run analytical queries.",
-    "tags": ["sql", "sqlite", "local"],
+    "tags": [
+      "sql",
+      "sqlite",
+      "local"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/sqlite",
     "version": null,
     "source": "curated",
@@ -579,7 +686,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["mcp-server-sqlite"]
+      "args": [
+        "mcp-server-sqlite"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -591,7 +700,11 @@
     "publisher": "Redis",
     "category": "database",
     "description": "Inspect keys, hashes, streams, and run commands against Redis instances.",
-    "tags": ["redis", "cache", "nosql"],
+    "tags": [
+      "redis",
+      "cache",
+      "nosql"
+    ],
     "homepage": "https://github.com/redis/mcp-redis",
     "version": null,
     "source": "curated",
@@ -621,7 +734,12 @@
     "publisher": "Community / Figma",
     "category": "design",
     "description": "Give coding agents structured access to Figma files, layouts, tokens, and components.",
-    "tags": ["design", "ui", "tokens", "figma"],
+    "tags": [
+      "design",
+      "ui",
+      "tokens",
+      "figma"
+    ],
     "homepage": "https://github.com/GLips/Figma-Context-MCP",
     "version": null,
     "source": "curated",
@@ -630,7 +748,9 @@
     "install": {
       "type": "npm",
       "package": "figma-developer-mcp",
-      "args": ["--stdio"]
+      "args": [
+        "--stdio"
+      ]
     },
     "env_vars": [
       {
@@ -651,7 +771,11 @@
     "publisher": "Community",
     "category": "cloud",
     "description": "Inspect pods, deployments, logs, services, and Helm releases in Kubernetes clusters.",
-    "tags": ["k8s", "devops", "containers"],
+    "tags": [
+      "k8s",
+      "devops",
+      "containers"
+    ],
     "homepage": "https://github.com/Flux159/mcp-server-kubernetes",
     "version": null,
     "source": "curated",
@@ -672,7 +796,12 @@
     "publisher": "Anthropic / MCP",
     "category": "other",
     "description": "Current time lookup and accurate IANA timezone conversions.",
-    "tags": ["time", "timezone", "utility", "official"],
+    "tags": [
+      "time",
+      "timezone",
+      "utility",
+      "official"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
     "version": null,
     "source": "curated",
@@ -681,7 +810,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["mcp-server-time"]
+      "args": [
+        "mcp-server-time"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -693,7 +824,11 @@
     "publisher": "Anthropic / MCP",
     "category": "dev",
     "description": "Official reference server exercising tools, prompts, resources, logging, and sampling.",
-    "tags": ["testing", "reference", "official"],
+    "tags": [
+      "testing",
+      "reference",
+      "official"
+    ],
     "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/everything",
     "version": null,
     "source": "curated",
@@ -714,7 +849,12 @@
     "publisher": "Google",
     "category": "browser",
     "description": "Inspect live Chrome tabs, network traffic, console logs, DOM, and Core Web Vitals.",
-    "tags": ["chrome", "devtools", "debugging", "performance"],
+    "tags": [
+      "chrome",
+      "devtools",
+      "debugging",
+      "performance"
+    ],
     "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
     "version": null,
     "source": "curated",
@@ -735,7 +875,12 @@
     "publisher": "Vercel",
     "category": "cloud",
     "description": "Official remote MCP for Vercel projects, deployments, build logs, domains, and runtime diagnostics.",
-    "tags": ["hosting", "nextjs", "deployments", "official"],
+    "tags": [
+      "hosting",
+      "nextjs",
+      "deployments",
+      "official"
+    ],
     "homepage": "https://vercel.com/docs/mcp",
     "version": null,
     "source": "curated",
@@ -763,7 +908,12 @@
     "publisher": "Neon",
     "category": "database",
     "description": "Manage serverless Neon PostgreSQL branches, schemas, SQL queries, and migrations.",
-    "tags": ["postgres", "serverless", "database", "official"],
+    "tags": [
+      "postgres",
+      "serverless",
+      "database",
+      "official"
+    ],
     "homepage": "https://neon.tech/docs/ai/neon-mcp-server",
     "version": null,
     "source": "curated",
@@ -772,7 +922,9 @@
     "install": {
       "type": "npm",
       "package": "@neondatabase/mcp-server-neon",
-      "args": ["start"]
+      "args": [
+        "start"
+      ]
     },
     "env_vars": [
       {
@@ -793,7 +945,12 @@
     "publisher": "MongoDB",
     "category": "database",
     "description": "Official MongoDB MCP server for Atlas clusters, collections, aggregation pipelines, and schema inspection.",
-    "tags": ["nosql", "mongodb", "atlas", "official"],
+    "tags": [
+      "nosql",
+      "mongodb",
+      "atlas",
+      "official"
+    ],
     "homepage": "https://github.com/mongodb-js/mongodb-mcp-server",
     "version": null,
     "source": "curated",
@@ -823,7 +980,12 @@
     "publisher": "Prisma",
     "category": "database",
     "description": "Official remote MCP for Prisma Postgres databases, schema management, and migrations.",
-    "tags": ["orm", "postgres", "migrations", "official"],
+    "tags": [
+      "orm",
+      "postgres",
+      "migrations",
+      "official"
+    ],
     "homepage": "https://www.prisma.io/docs",
     "version": null,
     "source": "curated",
@@ -851,7 +1013,12 @@
     "publisher": "Microsoft",
     "category": "cloud",
     "description": "Official Azure MCP server to inspect and manage Azure resources, storage, Cosmos DB, and Monitor logs.",
-    "tags": ["azure", "cloud", "microsoft", "official"],
+    "tags": [
+      "azure",
+      "cloud",
+      "microsoft",
+      "official"
+    ],
     "homepage": "https://github.com/Azure/azure-mcp",
     "version": null,
     "source": "curated",
@@ -860,7 +1027,10 @@
     "install": {
       "type": "npm",
       "package": "@azure/mcp",
-      "args": ["server", "start"]
+      "args": [
+        "server",
+        "start"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -872,7 +1042,12 @@
     "publisher": "Community",
     "category": "dev",
     "description": "Manage GitLab repositories, merge requests, issues, diffs, and CI/CD pipelines.",
-    "tags": ["git", "gitlab", "ci-cd", "devops"],
+    "tags": [
+      "git",
+      "gitlab",
+      "ci-cd",
+      "devops"
+    ],
     "homepage": "https://github.com/zereight/gitlab-mcp",
     "version": null,
     "source": "curated",
@@ -910,7 +1085,12 @@
     "publisher": "Datadog",
     "category": "cloud",
     "description": "Official remote Datadog MCP server for querying logs, metrics, APM traces, and active incidents.",
-    "tags": ["observability", "apm", "logs", "official"],
+    "tags": [
+      "observability",
+      "apm",
+      "logs",
+      "official"
+    ],
     "homepage": "https://docs.datadoghq.com",
     "version": null,
     "source": "curated",
@@ -938,7 +1118,12 @@
     "publisher": "Grafana",
     "category": "cloud",
     "description": "Query dashboards, Prometheus metrics, Loki logs, and alerts in Grafana instances.",
-    "tags": ["monitoring", "prometheus", "loki", "devops"],
+    "tags": [
+      "monitoring",
+      "prometheus",
+      "loki",
+      "devops"
+    ],
     "homepage": "https://github.com/grafana/mcp-grafana",
     "version": null,
     "source": "curated",
@@ -947,7 +1132,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["mcp-grafana"]
+      "args": [
+        "mcp-grafana"
+      ]
     },
     "env_vars": [
       {
@@ -976,7 +1163,12 @@
     "publisher": "Community / Atlassian",
     "category": "productivity",
     "description": "Search, create, and update Jira issues and Confluence wiki pages from your coding agent.",
-    "tags": ["jira", "confluence", "tickets", "wiki"],
+    "tags": [
+      "jira",
+      "confluence",
+      "tickets",
+      "wiki"
+    ],
     "homepage": "https://github.com/sooperset/mcp-atlassian",
     "version": null,
     "source": "curated",
@@ -985,7 +1177,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["mcp-atlassian"]
+      "args": [
+        "mcp-atlassian"
+      ]
     },
     "env_vars": [
       {
@@ -1014,7 +1208,12 @@
     "publisher": "wonderwhy-er",
     "category": "filesystem",
     "description": "Terminal execution, long-running process management, diff editing, and local filesystem automation.",
-    "tags": ["terminal", "shell", "files", "popular"],
+    "tags": [
+      "terminal",
+      "shell",
+      "files",
+      "popular"
+    ],
     "homepage": "https://desktopcommander.app",
     "version": null,
     "source": "curated",
@@ -1035,7 +1234,12 @@
     "publisher": "Devin / DeepWiki",
     "category": "docs",
     "description": "Free remote MCP server to explore architecture docs and ask questions about any public GitHub repo.",
-    "tags": ["github", "docs", "architecture", "remote"],
+    "tags": [
+      "github",
+      "docs",
+      "architecture",
+      "remote"
+    ],
     "homepage": "https://deepwiki.com",
     "version": null,
     "source": "curated",
@@ -1055,7 +1259,12 @@
     "publisher": "21st.dev",
     "category": "design",
     "description": "Generate modern React/Tailwind UI components and design inspiration directly in your editor.",
-    "tags": ["ui", "react", "tailwind", "components"],
+    "tags": [
+      "ui",
+      "react",
+      "tailwind",
+      "components"
+    ],
     "homepage": "https://21st.dev/magic",
     "version": null,
     "source": "curated",
@@ -1085,7 +1294,12 @@
     "publisher": "PostHog",
     "category": "cloud",
     "description": "Official remote MCP for product analytics, feature flags, errors, surveys, and HogQL queries.",
-    "tags": ["analytics", "flags", "observability", "official"],
+    "tags": [
+      "analytics",
+      "flags",
+      "observability",
+      "official"
+    ],
     "homepage": "https://posthog.com/docs/model-context-protocol",
     "version": null,
     "source": "curated",
@@ -1113,7 +1327,12 @@
     "publisher": "Resend",
     "category": "productivity",
     "description": "Send transactional emails, manage audiences, templates, and domains with Resend.",
-    "tags": ["email", "transactional", "notifications", "official"],
+    "tags": [
+      "email",
+      "transactional",
+      "notifications",
+      "official"
+    ],
     "homepage": "https://resend.com/docs",
     "version": null,
     "source": "curated",
@@ -1143,7 +1362,12 @@
     "publisher": "Community",
     "category": "memory",
     "description": "Search, read, create, and organize notes and backlinks inside local Obsidian vaults.",
-    "tags": ["notes", "pkm", "markdown", "knowledge"],
+    "tags": [
+      "notes",
+      "pkm",
+      "markdown",
+      "knowledge"
+    ],
     "homepage": "https://github.com/StevenStavrakis/obsidian-mcp",
     "version": null,
     "source": "curated",
@@ -1164,7 +1388,12 @@
     "publisher": "ahujasid",
     "category": "design",
     "description": "Control Blender for 3D scene creation, modeling, materials, and rendering via AI prompts.",
-    "tags": ["3d", "blender", "modeling", "creative"],
+    "tags": [
+      "3d",
+      "blender",
+      "modeling",
+      "creative"
+    ],
     "homepage": "https://github.com/ahujasid/blender-mcp",
     "version": null,
     "source": "curated",
@@ -1173,7 +1402,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["mcp-for-blender"]
+      "args": [
+        "mcp-for-blender"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -1185,7 +1416,12 @@
     "publisher": "Microsoft",
     "category": "docs",
     "description": "Convert PDFs, Word, Excel, PowerPoint, HTML, and audio files into clean LLM-ready Markdown.",
-    "tags": ["pdf", "office", "markdown", "official"],
+    "tags": [
+      "pdf",
+      "office",
+      "markdown",
+      "official"
+    ],
     "homepage": "https://github.com/microsoft/markitdown",
     "version": null,
     "source": "curated",
@@ -1194,7 +1430,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["markitdown-mcp"]
+      "args": [
+        "markitdown-mcp"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -1206,7 +1444,12 @@
     "publisher": "Community",
     "category": "search",
     "description": "Free web search without API keys using DuckDuckGo, plus clean webpage text fetching.",
-    "tags": ["search", "free", "no-key", "web"],
+    "tags": [
+      "search",
+      "free",
+      "no-key",
+      "web"
+    ],
     "homepage": "https://www.npmjs.com/package/duckduckgo-mcp-server",
     "version": null,
     "source": "curated",
@@ -1227,7 +1470,11 @@
     "publisher": "Community",
     "category": "productivity",
     "description": "Read schemas, query, create, and update records across Airtable bases and tables.",
-    "tags": ["spreadsheet", "database", "no-code"],
+    "tags": [
+      "spreadsheet",
+      "database",
+      "no-code"
+    ],
     "homepage": "https://github.com/domdomegg/airtable-mcp-server",
     "version": null,
     "source": "curated",
@@ -1257,7 +1504,11 @@
     "publisher": "Community",
     "category": "cloud",
     "description": "Inspect containers, images, volumes, networks, and tail logs directly from your agent.",
-    "tags": ["containers", "devops", "docker"],
+    "tags": [
+      "containers",
+      "devops",
+      "docker"
+    ],
     "homepage": "https://pypi.org/project/docker-mcp-server/",
     "version": null,
     "source": "curated",
@@ -1266,7 +1517,9 @@
     "install": {
       "type": "command",
       "command": "uvx",
-      "args": ["docker-mcp-server"]
+      "args": [
+        "docker-mcp-server"
+      ]
     },
     "env_vars": [],
     "headers": []
@@ -1278,7 +1531,12 @@
     "publisher": "Community",
     "category": "search",
     "description": "Fetch full timestamped transcripts from YouTube videos for summarization and research.",
-    "tags": ["youtube", "video", "transcript", "no-key"],
+    "tags": [
+      "youtube",
+      "video",
+      "transcript",
+      "no-key"
+    ],
     "homepage": "https://github.com/kimtaeyoon83/mcp-server-youtube-transcript",
     "version": null,
     "source": "curated",
@@ -1299,7 +1557,13 @@
     "publisher": "theorhd",
     "category": "dev",
     "description": "Token-efficient MCP server for codebase architecture exploration. Save 70-95% tokens when an AI agent explores a project.",
-    "tags": ["architecture", "code-exploration", "token-savings", "ast", "no-key"],
+    "tags": [
+      "architecture",
+      "code-exploration",
+      "token-savings",
+      "ast",
+      "no-key"
+    ],
     "homepage": "https://github.com/Theorhd/TokenDiet-MCP#readme",
     "version": "0.6.1",
     "source": "curated",
@@ -1309,6 +1573,2874 @@
       "type": "npm",
       "package": "tokendiet-mcp",
       "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "serena",
+    "registry_name": "io.github.oraios/serena",
+    "name": "Serena",
+    "publisher": "oraios",
+    "category": "dev",
+    "description": "Symbol-aware semantic code navigation and token-efficient refactoring powered by language servers (LSP) and ASTs.",
+    "tags": [
+      "ast",
+      "lsp",
+      "refactoring",
+      "semantic",
+      "no-key"
+    ],
+    "homepage": "https://github.com/oraios/serena",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 51,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/oraios/serena",
+        "serena",
+        "start-mcp-server"
+      ]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "repomix",
+    "registry_name": "io.github.yamadashy/repomix",
+    "name": "Repomix",
+    "publisher": "yamadashy",
+    "category": "dev",
+    "description": "Pack local or remote codebases into structured, AI-friendly context with secret masking and token counting.",
+    "tags": [
+      "repo",
+      "context",
+      "tokens",
+      "packing",
+      "no-key"
+    ],
+    "homepage": "https://repomix.com",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 52,
+    "install": {
+      "type": "npm",
+      "package": "repomix",
+      "args": [
+        "--mcp"
+      ]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "semgrep",
+    "registry_name": "com.semgrep/semgrep-mcp",
+    "name": "Semgrep Security",
+    "publisher": "Semgrep",
+    "category": "dev",
+    "description": "Static analysis and security vulnerability scanning inside your coding agent loop.",
+    "tags": [
+      "security",
+      "sast",
+      "lint",
+      "scanning",
+      "official"
+    ],
+    "homepage": "https://github.com/semgrep/semgrep",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 53,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": [
+        "semgrep-mcp"
+      ]
+    },
+    "env_vars": [
+      {
+        "name": "SEMGREP_APP_TOKEN",
+        "description": "Optional Semgrep AppSec Platform token for custom rules",
+        "required": false,
+        "is_secret": true,
+        "default_value": null,
+        "secret_key_hint": "semgrep_token"
+      }
+    ],
+    "headers": []
+  },
+  {
+    "id": "ast-grep",
+    "registry_name": "io.github.ast-grep/ast-grep-mcp",
+    "name": "ast-grep",
+    "publisher": "ast-grep",
+    "category": "dev",
+    "description": "Structural AST-based code search, linting, and safe pattern-based refactoring across languages.",
+    "tags": [
+      "ast",
+      "search",
+      "refactoring",
+      "lint",
+      "no-key"
+    ],
+    "homepage": "https://github.com/ast-grep/ast-grep-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 54,
+    "install": {
+      "type": "command",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/ast-grep/ast-grep-mcp",
+        "ast-grep-server"
+      ]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "next-devtools",
+    "registry_name": "com.vercel/next-devtools-mcp",
+    "name": "Next.js DevTools",
+    "publisher": "Vercel",
+    "category": "dev",
+    "description": "Connect coding agents directly to a running Next.js dev server for routes, runtime errors, and build logs.",
+    "tags": [
+      "nextjs",
+      "react",
+      "debugging",
+      "devtools",
+      "no-key"
+    ],
+    "homepage": "https://github.com/vercel/next-devtools-mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 55,
+    "install": {
+      "type": "npm",
+      "package": "next-devtools-mcp",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "shadcn",
+    "registry_name": "com.shadcn/mcp",
+    "name": "shadcn/ui",
+    "publisher": "shadcn",
+    "category": "design",
+    "description": "Search, browse, and install shadcn/ui components and blocks directly from configured registries.",
+    "tags": [
+      "ui",
+      "react",
+      "tailwind",
+      "components",
+      "official"
+    ],
+    "homepage": "https://ui.shadcn.com/docs/mcp",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 56,
+    "install": {
+      "type": "npm",
+      "package": "shadcn@latest",
+      "args": [
+        "mcp"
+      ]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "eslint",
+    "registry_name": "org.eslint/mcp",
+    "name": "ESLint",
+    "publisher": "ESLint",
+    "category": "dev",
+    "description": "Official ESLint MCP server so agents can lint and fix code against your repository's exact lint rules.",
+    "tags": [
+      "lint",
+      "javascript",
+      "typescript",
+      "official",
+      "no-key"
+    ],
+    "homepage": "https://eslint.org/docs/latest/use/mcp",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 57,
+    "install": {
+      "type": "npm",
+      "package": "@eslint/mcp@latest",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "nx",
+    "registry_name": "dev.nx/nx-mcp",
+    "name": "Nx Monorepo",
+    "publisher": "Nx",
+    "category": "dev",
+    "description": "Expose your Nx workspace project graph, dependency boundaries, tasks, and docs to coding agents.",
+    "tags": [
+      "monorepo",
+      "graph",
+      "build",
+      "official",
+      "no-key"
+    ],
+    "homepage": "https://github.com/nrwl/nx-console",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 58,
+    "install": {
+      "type": "npm",
+      "package": "nx-mcp@latest",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "convex",
+    "registry_name": "dev.convex/mcp",
+    "name": "Convex",
+    "publisher": "Convex",
+    "category": "database",
+    "description": "Official Convex backend MCP to inspect schemas, query live tables, read logs, and check function specs.",
+    "tags": [
+      "backend",
+      "realtime",
+      "database",
+      "official"
+    ],
+    "homepage": "https://docs.convex.dev/ai/convex-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 59,
+    "install": {
+      "type": "npm",
+      "package": "convex@latest",
+      "args": [
+        "mcp",
+        "start"
+      ]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "firebase",
+    "registry_name": "com.google/firebase-mcp",
+    "name": "Firebase",
+    "publisher": "Google / Firebase",
+    "category": "cloud",
+    "description": "Official Firebase CLI MCP for managing projects, Auth users, Firestore queries, Realtime DB, and docs.",
+    "tags": [
+      "firebase",
+      "firestore",
+      "auth",
+      "cloud",
+      "official"
+    ],
+    "homepage": "https://firebase.google.com/docs/cli/mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 60,
+    "install": {
+      "type": "npm",
+      "package": "firebase-tools",
+      "args": [
+        "mcp"
+      ]
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "turso",
+    "registry_name": "tech.turso/mcp",
+    "name": "Turso (libSQL)",
+    "publisher": "Turso",
+    "category": "database",
+    "description": "Remote MCP server for serverless SQLite/libSQL database inspection, queries, diffs, and migrations.",
+    "tags": [
+      "sqlite",
+      "libsql",
+      "edge",
+      "database",
+      "official"
+    ],
+    "homepage": "https://turso.tech",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 61,
+    "install": {
+      "type": "remote_http",
+      "url": "https://mcp.turso.ai"
+    },
+    "env_vars": [],
+    "headers": [
+      {
+        "name": "Authorization",
+        "description": "Turso Bearer token (optional if OAuth is used)",
+        "required": false,
+        "is_secret": true,
+        "secret_key_hint": "turso_token"
+      }
+    ]
+  },
+  {
+    "id": "terraform",
+    "registry_name": "com.hashicorp/terraform-mcp-server",
+    "name": "Terraform",
+    "publisher": "HashiCorp",
+    "category": "cloud",
+    "description": "Official HashiCorp MCP server to query the Terraform Registry, providers, modules, and HCP workspaces.",
+    "tags": [
+      "iac",
+      "terraform",
+      "cloud",
+      "devops",
+      "official"
+    ],
+    "homepage": "https://github.com/hashicorp/terraform-mcp-server",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 62,
+    "install": {
+      "type": "command",
+      "command": "terraform-mcp-server",
+      "args": []
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-find-skills",
+    "registry_name": null,
+    "name": "Find Skills",
+    "publisher": "Vercel Labs",
+    "category": "skills",
+    "description": "Meta-skill to discover, search, and install SKILL.md agent skills across the skills.sh ecosystem.",
+    "tags": [
+      "skills",
+      "meta",
+      "discovery",
+      "dev"
+    ],
+    "homepage": "https://github.com/vercel-labs/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 101,
+    "install": {
+      "type": "skill",
+      "repo": "vercel-labs/skills",
+      "skill": "find-skills"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-creator",
+    "registry_name": null,
+    "name": "Skill Creator",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Official Anthropic toolkit to author, structure, and benchmark spec-compliant SKILL.md agent skills.",
+    "tags": [
+      "skills",
+      "meta",
+      "authoring",
+      "dev",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 102,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "skill-creator"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-frontend-design",
+    "registry_name": null,
+    "name": "Frontend Design",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Production-grade UI/UX design tokens, typography, layout rhythm, and anti-slop frontend standards.",
+    "tags": [
+      "skills",
+      "frontend",
+      "design",
+      "ui",
+      "ux",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 103,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "frontend-design"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-react-best-practices",
+    "registry_name": null,
+    "name": "React Best Practices",
+    "publisher": "Vercel Labs",
+    "category": "skills",
+    "description": "Vercel engineering playbook for React and Next.js performance, bundle size, and Server Components.",
+    "tags": [
+      "skills",
+      "frontend",
+      "react",
+      "nextjs",
+      "performance",
+      "dev"
+    ],
+    "homepage": "https://github.com/vercel-labs/agent-skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 104,
+    "install": {
+      "type": "skill",
+      "repo": "vercel-labs/agent-skills",
+      "skill": "vercel-react-best-practices"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-web-design-guidelines",
+    "registry_name": null,
+    "name": "Web Design Guidelines",
+    "publisher": "Vercel Labs",
+    "category": "skills",
+    "description": "Review UI code for accessibility (ARIA), responsiveness, contrast, i18n, and modern web standards.",
+    "tags": [
+      "skills",
+      "frontend",
+      "design",
+      "a11y",
+      "audit"
+    ],
+    "homepage": "https://github.com/vercel-labs/agent-skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 105,
+    "install": {
+      "type": "skill",
+      "repo": "vercel-labs/agent-skills",
+      "skill": "web-design-guidelines"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-ui-ux-pro-max",
+    "registry_name": null,
+    "name": "UI/UX Pro Max",
+    "publisher": "nextlevelbuilder",
+    "category": "skills",
+    "description": "Searchable design intelligence database of UI styles, color palettes, font pairings, charts, and UX rules.",
+    "tags": [
+      "skills",
+      "design",
+      "ui",
+      "ux",
+      "frontend",
+      "popular"
+    ],
+    "homepage": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 106,
+    "install": {
+      "type": "skill",
+      "repo": "nextlevelbuilder/ui-ux-pro-max-skill",
+      "skill": null
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-brainstorming",
+    "registry_name": null,
+    "name": "Brainstorming (Superpowers)",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Structured design & requirements exploration before writing code to avoid premature implementations.",
+    "tags": [
+      "skills",
+      "dev",
+      "planning",
+      "architecture",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 107,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "brainstorming"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-systematic-debugging",
+    "registry_name": null,
+    "name": "Systematic Debugging",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Disciplined root-cause investigation methodology for bugs, test failures, and unexpected behavior.",
+    "tags": [
+      "skills",
+      "dev",
+      "debugging",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 108,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "systematic-debugging"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-tdd",
+    "registry_name": null,
+    "name": "Test-Driven Development",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Enforce strict Red-Green-Refactor cycles so agents write failing tests before implementation code.",
+    "tags": [
+      "skills",
+      "dev",
+      "testing",
+      "tdd",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 109,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "test-driven-development"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-writing-plans",
+    "registry_name": null,
+    "name": "Writing Plans",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Turn specs into clear, testable step-by-step implementation plans with verification checkpoints.",
+    "tags": [
+      "skills",
+      "dev",
+      "planning",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 110,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "writing-plans"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-grill-me",
+    "registry_name": null,
+    "name": "Grill Me",
+    "publisher": "Matt Pocock",
+    "category": "skills",
+    "description": "Senior-architect interview skill that interrogates your plan or design for edge cases and flaws.",
+    "tags": [
+      "skills",
+      "dev",
+      "architecture",
+      "review",
+      "audit"
+    ],
+    "homepage": "https://github.com/mattpocock/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 111,
+    "install": {
+      "type": "skill",
+      "repo": "mattpocock/skills",
+      "skill": "grill-me"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-improve-architecture",
+    "registry_name": null,
+    "name": "Improve Codebase Architecture",
+    "publisher": "Matt Pocock",
+    "category": "skills",
+    "description": "Deep module boundary scanning and structured architectural refactoring recommendations.",
+    "tags": [
+      "skills",
+      "dev",
+      "architecture",
+      "refactoring",
+      "audit"
+    ],
+    "homepage": "https://github.com/mattpocock/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 112,
+    "install": {
+      "type": "skill",
+      "repo": "mattpocock/skills",
+      "skill": "improve-codebase-architecture"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-mcp-builder",
+    "registry_name": null,
+    "name": "MCP Builder",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Guide coding agents to design, build, and test clean Model Context Protocol (MCP) servers.",
+    "tags": [
+      "skills",
+      "dev",
+      "mcp",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 113,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "mcp-builder"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-supabase-postgres",
+    "registry_name": null,
+    "name": "Supabase Postgres Best Practices",
+    "publisher": "Supabase",
+    "category": "skills",
+    "description": "Official PostgreSQL schema design, indexing, RLS security, and query optimization guidelines.",
+    "tags": [
+      "skills",
+      "dev",
+      "database",
+      "postgres",
+      "security",
+      "official"
+    ],
+    "homepage": "https://github.com/supabase/agent-skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 114,
+    "install": {
+      "type": "skill",
+      "repo": "supabase/agent-skills",
+      "skill": "supabase-postgres-best-practices"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-webapp-testing",
+    "registry_name": null,
+    "name": "Webapp Testing",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Playwright browser automation scripts to test local web applications, UI flows, and console errors.",
+    "tags": [
+      "skills",
+      "frontend",
+      "testing",
+      "qa",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 115,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "webapp-testing"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-canvas-design",
+    "registry_name": null,
+    "name": "Canvas Design",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Create visual posters, graphics, and editorial art assets in PNG/PDF with strong visual hierarchy.",
+    "tags": [
+      "skills",
+      "design",
+      "visual",
+      "graphics",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 116,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "canvas-design"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-theme-factory",
+    "registry_name": null,
+    "name": "Theme Factory",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Apply cohesive color palettes and typography themes across slides, docs, HTML pages, and UI.",
+    "tags": [
+      "skills",
+      "design",
+      "themes",
+      "branding",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 117,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "theme-factory"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-remotion",
+    "registry_name": null,
+    "name": "Remotion Video",
+    "publisher": "Remotion",
+    "category": "skills",
+    "description": "Programmatic video creation, animation, captions, and rendering guidelines using React & Remotion.",
+    "tags": [
+      "skills",
+      "video",
+      "generation",
+      "animation",
+      "react",
+      "official"
+    ],
+    "homepage": "https://github.com/remotion-dev/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 118,
+    "install": {
+      "type": "skill",
+      "repo": "remotion-dev/skills",
+      "skill": "remotion-best-practices"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-hyperframes",
+    "registry_name": null,
+    "name": "HyperFrames Video",
+    "publisher": "HeyGen",
+    "category": "skills",
+    "description": "Generate deterministic MP4 videos using pure HTML, CSS, GSAP, and FFmpeg with zero build step.",
+    "tags": [
+      "skills",
+      "video",
+      "generation",
+      "animation",
+      "html",
+      "gsap"
+    ],
+    "homepage": "https://github.com/heygen-com/hyperframes",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 119,
+    "install": {
+      "type": "skill",
+      "repo": "heygen-com/hyperframes",
+      "skill": null
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-ffmpeg-video",
+    "registry_name": null,
+    "name": "FFmpeg Video Editing",
+    "publisher": "kajisho5",
+    "category": "skills",
+    "description": "Local video editing automation: cuts, transitions, 9:16 reframing, Whisper karaoke captions, and audio leveling.",
+    "tags": [
+      "skills",
+      "video",
+      "editing",
+      "ffmpeg",
+      "whisper",
+      "subtitles"
+    ],
+    "homepage": "https://github.com/kajisho5/ffmpeg-skill",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 120,
+    "install": {
+      "type": "skill",
+      "repo": "kajisho5/ffmpeg-skill",
+      "skill": null
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-variant-analysis",
+    "registry_name": null,
+    "name": "Variant Analysis (Security)",
+    "publisher": "Trail of Bits",
+    "category": "skills",
+    "description": "Find vulnerability variants across codebases using CodeQL/Semgrep-style interprocedural audit patterns.",
+    "tags": [
+      "skills",
+      "security",
+      "audit",
+      "vulnerability",
+      "codeql",
+      "semgrep"
+    ],
+    "homepage": "https://github.com/trailofbits/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 121,
+    "install": {
+      "type": "skill",
+      "repo": "trailofbits/skills",
+      "skill": "variant-analysis"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-c-review",
+    "registry_name": null,
+    "name": "Security Code Review",
+    "publisher": "Trail of Bits",
+    "category": "skills",
+    "description": "Structured security code review and vulnerability assessment workflow from Trail of Bits.",
+    "tags": [
+      "skills",
+      "security",
+      "audit",
+      "review"
+    ],
+    "homepage": "https://github.com/trailofbits/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 122,
+    "install": {
+      "type": "skill",
+      "repo": "trailofbits/skills",
+      "skill": "c-review"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-patching-bugs",
+    "registry_name": null,
+    "name": "Patching Bugs (Security)",
+    "publisher": "Trail of Bits",
+    "category": "skills",
+    "description": "Systematic bug reproduction, root-cause patching, and regression verification for security fixes.",
+    "tags": [
+      "skills",
+      "security",
+      "audit",
+      "patching",
+      "dev"
+    ],
+    "homepage": "https://github.com/trailofbits/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 123,
+    "install": {
+      "type": "skill",
+      "repo": "trailofbits/skills",
+      "skill": "patching-bugs"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-ffuf-fuzzing",
+    "registry_name": null,
+    "name": "Web Fuzzing (ffuf)",
+    "publisher": "Trail of Bits",
+    "category": "skills",
+    "description": "Web directory, route, and parameter fuzzing workflows for authorized security audits.",
+    "tags": [
+      "skills",
+      "security",
+      "audit",
+      "pentest",
+      "fuzzing"
+    ],
+    "homepage": "https://github.com/trailofbits/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 124,
+    "install": {
+      "type": "skill",
+      "repo": "trailofbits/skills",
+      "skill": "ffuf-web-fuzzing"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-yara-authoring",
+    "registry_name": null,
+    "name": "YARA Rule Authoring",
+    "publisher": "Trail of Bits",
+    "category": "skills",
+    "description": "Write and validate YARA-X detection rules and malware analysis heuristics.",
+    "tags": [
+      "skills",
+      "security",
+      "malware",
+      "detection",
+      "audit"
+    ],
+    "homepage": "https://github.com/trailofbits/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 125,
+    "install": {
+      "type": "skill",
+      "repo": "trailofbits/skills",
+      "skill": "yara-authoring"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-financial-analyst",
+    "registry_name": null,
+    "name": "Financial Analyst",
+    "publisher": "alirezarezvani",
+    "category": "skills",
+    "description": "Financial ratio analysis, budgeting, forecasting, variance analysis, and executive financial reports.",
+    "tags": [
+      "skills",
+      "finance",
+      "analysis",
+      "accounting",
+      "forecasting"
+    ],
+    "homepage": "https://github.com/alirezarezvani/claude-skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 126,
+    "install": {
+      "type": "skill",
+      "repo": "alirezarezvani/claude-skills",
+      "skill": "financial-analyst"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-dcf-valuation",
+    "registry_name": null,
+    "name": "DCF Valuation",
+    "publisher": "claude-office-skills",
+    "category": "skills",
+    "description": "Discounted Cash Flow (DCF) modeling, WACC calculation, terminal value, and sensitivity tables.",
+    "tags": [
+      "skills",
+      "finance",
+      "valuation",
+      "dcf",
+      "excel",
+      "modeling"
+    ],
+    "homepage": "https://github.com/claude-office-skills/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 127,
+    "install": {
+      "type": "skill",
+      "repo": "claude-office-skills/skills",
+      "skill": "dcf-valuation"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-company-valuation",
+    "registry_name": null,
+    "name": "Company Valuation",
+    "publisher": "himself65",
+    "category": "skills",
+    "description": "Multiples analysis, comps tables, and structured equity valuation research workflows.",
+    "tags": [
+      "skills",
+      "finance",
+      "equity",
+      "valuation",
+      "research"
+    ],
+    "homepage": "https://github.com/himself65/finance-skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 128,
+    "install": {
+      "type": "skill",
+      "repo": "himself65/finance-skills",
+      "skill": "company-valuation"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-xlsx",
+    "registry_name": null,
+    "name": "Excel & Spreadsheets (XLSX)",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Official skill to create, edit, analyze, and verify complex Excel formulas, models, and charts.",
+    "tags": [
+      "skills",
+      "finance",
+      "excel",
+      "spreadsheets",
+      "data",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 129,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "xlsx"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-pdf",
+    "registry_name": null,
+    "name": "PDF Processing",
+    "publisher": "Anthropic",
+    "category": "skills",
+    "description": "Official skill to extract text/tables, fill forms, merge, split, and generate production PDFs.",
+    "tags": [
+      "skills",
+      "docs",
+      "pdf",
+      "finance",
+      "audit",
+      "official"
+    ],
+    "homepage": "https://github.com/anthropics/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 130,
+    "install": {
+      "type": "skill",
+      "repo": "anthropics/skills",
+      "skill": "pdf"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-marketing",
+    "registry_name": null,
+    "name": "Marketing & Copywriting",
+    "publisher": "Corey Haines",
+    "category": "skills",
+    "description": "High-converting copywriting, CRO, launch playbooks, landing pages, and growth marketing frameworks.",
+    "tags": [
+      "skills",
+      "marketing",
+      "copywriting",
+      "cro",
+      "growth"
+    ],
+    "homepage": "https://github.com/coreyhaines31/marketingskills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 131,
+    "install": {
+      "type": "skill",
+      "repo": "coreyhaines31/marketingskills",
+      "skill": null
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-seo",
+    "registry_name": null,
+    "name": "SEO Audit & Strategy",
+    "publisher": "AgriciDaniel",
+    "category": "skills",
+    "description": "Technical SEO audits, keyword clustering, schema markup, and content optimization workflows.",
+    "tags": [
+      "skills",
+      "seo",
+      "audit",
+      "marketing",
+      "content"
+    ],
+    "homepage": "https://github.com/AgriciDaniel/claude-seo",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 132,
+    "install": {
+      "type": "skill",
+      "repo": "AgriciDaniel/claude-seo",
+      "skill": null
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-animate",
+    "registry_name": null,
+    "name": "Animate",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Build an animation from scratch, making the decisions in the order that determines whether it feels right — should it animate at all, what purpose, which tool, which properties, which curve and duration, how it...",
+    "tags": [
+      "skills",
+      "frontend",
+      "design",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 133,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "animate"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-api-contract-first",
+    "registry_name": null,
+    "name": "API Contract First",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when designing, documenting, or implementing REST / RPC APIs - enforces contract-first schemas (Zod/TypeBox/OpenAPI), strict request/response DTOs, RFC 7807 Problem Details error formatting, and backward...",
+    "tags": [
+      "skills",
+      "design",
+      "backend",
+      "typescript",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 134,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "api-contract-first"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-app-intents",
+    "registry_name": null,
+    "name": "App Intents",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Writes and reviews Swift App Intents code that exposes app actions and data to Siri, Shortcuts, Spotlight, widgets, Control Center, and Apple Intelligence. Use when adding AppIntent, AppEntity, OpenIntent...",
+    "tags": [
+      "skills",
+      "swift",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 135,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "app-intents"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-app-store-changelog",
+    "registry_name": null,
+    "name": "App Store Changelog",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Create user-facing App Store release notes by collecting and summarizing all user-impacting changes since the last git tag (or a specified ref). Use when asked to generate a comprehensive release changelog, App Store...",
+    "tags": [
+      "skills",
+      "ios",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 136,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "app-store-changelog"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-backend-security-hardening",
+    "registry_name": null,
+    "name": "Backend Security Hardening",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when building or auditing backend security - enforces OWASP Top 10 defenses, object-level authorization (IDOR prevention), rate limiting, timing-safe crypto, secure headers, and secret management",
+    "tags": [
+      "skills",
+      "design",
+      "security",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 137,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "backend-security-hardening"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-background-execution",
+    "registry_name": null,
+    "name": "Background Execution",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Writes and reviews Swift code for background execution on Apple platforms - BGTaskScheduler (app refresh, processing, continued processing), beginBackgroundTask assertions, background URLSession downloads/uploads...",
+    "tags": [
+      "skills",
+      "swift",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 138,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "background-execution"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-clean-architecture-reviewer",
+    "registry_name": null,
+    "name": "Clean Architecture Reviewer",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when designing, building, or reviewing backend software architecture - enforces Hexagonal / Clean Architecture boundaries, dependency inversion, pure domain models, and Ports & Adapters separation",
+    "tags": [
+      "skills",
+      "design",
+      "audit",
+      "backend",
+      "architecture",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 139,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "clean-architecture-reviewer"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-core-data-expert",
+    "registry_name": null,
+    "name": "Core Data Expert",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Expert Core Data guidance (iOS/macOS): stack setup, fetch requests & NSFetchedResultsController, saving/merge conflicts, threading & Swift Concurrency, batch operations & persistent history, migrations, performance...",
+    "tags": [
+      "skills",
+      "swift",
+      "ios",
+      "design",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 140,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "core-data-expert"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-database-sql-optimizer",
+    "registry_name": null,
+    "name": "Database SQL Optimizer",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when designing database schemas, writing queries, migrations, or working with ORMs (Drizzle, Prisma, Kysely, PostgreSQL) - enforces N+1 query prevention, ACID transactions, safe indexation, and non-blocking...",
+    "tags": [
+      "skills",
+      "design",
+      "backend",
+      "database",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 141,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "database-sql-optimizer"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-dispatching-parallel-agents",
+    "registry_name": null,
+    "name": "Dispatching Parallel Agents",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when facing 2+ independent tasks that can be worked on without shared state or sequential dependencies",
+    "tags": [
+      "skills",
+      "dev",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 142,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "dispatching-parallel-agents"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-executing-plans",
+    "registry_name": null,
+    "name": "Executing Plans",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when you have a written implementation plan to execute in a separate session with review checkpoints",
+    "tags": [
+      "skills",
+      "audit",
+      "dev",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 143,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "executing-plans"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-fastify-pro",
+    "registry_name": null,
+    "name": "Fastify Pro",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when building, structuring, or optimizing Fastify backend applications - enforces plugin encapsulation, fastify-plugin (fp), lifecycle hooks, TypeBox/Zod schema validation, and Pino logging standards",
+    "tags": [
+      "skills",
+      "design",
+      "backend",
+      "typescript",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 144,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "fastify-pro"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-figma-to-swiftui",
+    "registry_name": null,
+    "name": "Figma To SwiftUI",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Implement or update iOS SwiftUI UI from Figma designs; also use for implementation plans, token mapping, or asset export for that UI.",
+    "tags": [
+      "skills",
+      "swift",
+      "ios",
+      "frontend",
+      "design",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 145,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "figma-to-swiftui"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-finishing-a-development-branch",
+    "registry_name": null,
+    "name": "Finishing A Development Branch",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when implementation is complete, all tests pass, and you need to decide how to integrate the work",
+    "tags": [
+      "skills",
+      "testing",
+      "dev",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 146,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "finishing-a-development-branch"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-frontend-craft",
+    "registry_name": null,
+    "name": "Frontend Craft",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when building, refactoring, or reviewing frontend components, pages, and architectures - enforces component purity, unidirectional data flow, custom hooks extraction, modern CSS layout standards, and resilient...",
+    "tags": [
+      "skills",
+      "frontend",
+      "design",
+      "audit",
+      "architecture",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 147,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "frontend-craft"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-graphify",
+    "registry_name": null,
+    "name": "Graphify",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use for any question about a codebase, its architecture, file relationships, or project content — especially when graphify-out/ exists, where the question should be treated as a graphify query first. Turns any input...",
+    "tags": [
+      "skills",
+      "architecture",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 148,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "graphify"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-ios-accessibility",
+    "registry_name": null,
+    "name": "iOS Accessibility",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Expert guidance on iOS accessibility best practices, patterns, and implementation. Use when developers mention: (1) iOS accessibility, VoiceOver, Dynamic Type, or assistive technologies, (2) accessibility labels...",
+    "tags": [
+      "skills",
+      "ios",
+      "design",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 149,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "ios-accessibility"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-ios-simulator-skill",
+    "registry_name": null,
+    "name": "iOS Simulator Skill",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "29 production-ready scripts for iOS app testing, building, and automation. Provides semantic UI navigation, build automation, accessibility testing, and simulator lifecycle management. Optimized for AI agents with...",
+    "tags": [
+      "skills",
+      "ios",
+      "design",
+      "testing",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 150,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "ios-simulator-skill"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-nextjs-app-router-audit",
+    "registry_name": null,
+    "name": "Next.js App Router Audit",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when building, auditing, or refactoring Next.js App Router applications - enforces Server Component boundaries, Server Action security, waterfall elimination, streaming Suspense, cache tag revalidation, and...",
+    "tags": [
+      "skills",
+      "frontend",
+      "design",
+      "security",
+      "audit",
+      "typescript",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 151,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "nextjs-app-router-audit"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-observability",
+    "registry_name": null,
+    "name": "Observability",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Writes and reviews Swift observability code on Apple platforms - unified logging (Logger, OSLog, privacy redaction, log levels and persistence), signposts and Instruments, activity tracing, MetricKit metrics and...",
+    "tags": [
+      "skills",
+      "swift",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 152,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "observability"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-openshorts",
+    "registry_name": null,
+    "name": "OpenShorts",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Turn long videos and Twitch/YouTube VODs (including Twitch Sub-Only VODs) into vertical 9:16 clips with burned-in subtitles using local MCP execution and zero external LLM API keys. Use when the user wants to analyze...",
+    "tags": [
+      "skills",
+      "video",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 153,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "openshorts"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-receiving-code-review",
+    "registry_name": null,
+    "name": "Receiving Code Review",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when receiving code review feedback, before implementing suggestions, especially if feedback seems unclear or technically questionable - requires technical rigor and verification, not performative agreement or...",
+    "tags": [
+      "skills",
+      "design",
+      "audit",
+      "backend",
+      "testing",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 154,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "receiving-code-review"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-refactoring-catalog-pro",
+    "registry_name": null,
+    "name": "Refactoring Catalog Pro",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when restructuring, modernizing, or cleaning up existing code without altering its external behavior - enforces characterization testing, code smell detection, and atomic refactoring steps",
+    "tags": [
+      "skills",
+      "backend",
+      "testing",
+      "architecture",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 155,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "refactoring-catalog-pro"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-requesting-code-review",
+    "registry_name": null,
+    "name": "Requesting Code Review",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when completing tasks, implementing major features, or before merging to verify work meets requirements",
+    "tags": [
+      "skills",
+      "design",
+      "audit",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 156,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "requesting-code-review"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-review-animations",
+    "registry_name": null,
+    "name": "Review Animations",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Reviews animation and motion code against a high craft bar derived from Emil Kowalski's design engineering philosophy. Default to flagging; approval is earned.",
+    "tags": [
+      "skills",
+      "frontend",
+      "design",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 157,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "review-animations"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-axum",
+    "registry_name": null,
+    "name": "Rust Axum",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when building HTTP APIs with axum.",
+    "tags": [
+      "skills",
+      "rust",
+      "design",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 158,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-axum"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-clap",
+    "registry_name": null,
+    "name": "Rust Clap",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when building CLI tools with clap in Rust.",
+    "tags": [
+      "skills",
+      "rust",
+      "design",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 159,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-clap"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-code-audit",
+    "registry_name": null,
+    "name": "Rust Code Audit",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when auditing Rust repos: security audit, secret exposure, dependency and supply-chain risk, CI.",
+    "tags": [
+      "skills",
+      "rust",
+      "security",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 160,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-code-audit"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-debugging",
+    "registry_name": null,
+    "name": "Rust Debugging",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when debugging Rust code or fixing errors.",
+    "tags": [
+      "skills",
+      "rust",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 161,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-debugging"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-dependencies",
+    "registry_name": null,
+    "name": "Rust Dependencies",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when managing Rust dependencies, versions, and semver.",
+    "tags": [
+      "skills",
+      "rust",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 162,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-dependencies"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-diesel",
+    "registry_name": null,
+    "name": "Rust Diesel",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when working with databases in Rust using Diesel ORM.",
+    "tags": [
+      "skills",
+      "rust",
+      "backend",
+      "database",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 163,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-diesel"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-fundamentals",
+    "registry_name": null,
+    "name": "Rust Fundamentals",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when learning or reviewing Rust language basics.",
+    "tags": [
+      "skills",
+      "rust",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 164,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-fundamentals"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-production",
+    "registry_name": null,
+    "name": "Rust Production",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when designing, reviewing, or shipping production Rust.",
+    "tags": [
+      "skills",
+      "rust",
+      "design",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 165,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-production"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-ratatui",
+    "registry_name": null,
+    "name": "Rust Ratatui",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when building terminal UIs with Ratatui.",
+    "tags": [
+      "skills",
+      "rust",
+      "design",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 166,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-ratatui"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-rayon",
+    "registry_name": null,
+    "name": "Rust Rayon",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when adding data parallelism to Rust with rayon.",
+    "tags": [
+      "skills",
+      "rust",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 167,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-rayon"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-serde",
+    "registry_name": null,
+    "name": "Rust Serde",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when serializing/deserializing Rust data.",
+    "tags": [
+      "skills",
+      "rust",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 168,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-serde"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-skills",
+    "registry_name": null,
+    "name": "Rust Skills",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Comprehensive Rust coding guidelines with 265 rules across 26 categories. Use when writing, reviewing, or refactoring Rust code. Covers ownership, error handling, async patterns, concurrency, unsafe code, API design...",
+    "tags": [
+      "skills",
+      "rust",
+      "design",
+      "security",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 169,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-skills"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-std",
+    "registry_name": null,
+    "name": "Rust std",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when choosing or using Rust standard-library APIs.",
+    "tags": [
+      "skills",
+      "rust",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 170,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-std"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-tokio",
+    "registry_name": null,
+    "name": "Rust Tokio",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when writing, reviewing, or debugging async Rust with tokio - runtime setup (#[tokio::main], Builder), tokio::spawn / JoinSet / spawn_blocking, select!, mpsc/oneshot/broadcast/watch channels, tokio::sync (Mutex...",
+    "tags": [
+      "skills",
+      "rust",
+      "design",
+      "audit",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 171,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-tokio"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rust-unsafe-checker",
+    "registry_name": null,
+    "name": "Rust Unsafe Checker",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when writing or reviewing unsafe Rust or FFI.",
+    "tags": [
+      "skills",
+      "rust",
+      "security",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 172,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rust-unsafe-checker"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-rustoria",
+    "registry_name": null,
+    "name": "Rustoria",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Production-grade Rust engineering guidance for AI agents. Use for designing, implementing, reviewing, or debugging Rust code.",
+    "tags": [
+      "skills",
+      "rust",
+      "design",
+      "audit",
+      "dev",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 173,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "rustoria"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-security-audit",
+    "registry_name": null,
+    "name": "Security Audit",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Security guidance and vulnerability review for codebases, APIs, services, CLI tools, libraries, and daemons. Use for security questions, focused reviews, vulnerability research, security audits, or pen tests. Run the...",
+    "tags": [
+      "skills",
+      "design",
+      "security",
+      "audit",
+      "backend",
+      "testing",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 174,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "security-audit"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-subagent-driven-development",
+    "registry_name": null,
+    "name": "Subagent Driven Development",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when executing implementation plans with independent tasks in the current session",
+    "tags": [
+      "skills",
+      "dev",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 175,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "subagent-driven-development"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swift-api-design-guidelines-skill",
+    "registry_name": null,
+    "name": "Swift API Design Guidelines Skill",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Write, review, or improve Swift APIs using Swift API Design Guidelines for naming, argument labels, documentation comments, terminology, and general conventions. Use when designing new APIs, refactoring existing...",
+    "tags": [
+      "skills",
+      "swift",
+      "design",
+      "audit",
+      "backend",
+      "architecture",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 176,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swift-api-design-guidelines-skill"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swift-architecture-skill",
+    "registry_name": null,
+    "name": "Swift Architecture Skill",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Swift iOS architecture guidance and playbooks for MVVM, MVI, TCA, Clean Architecture, VIPER, MVP, Coordinator, and Reactive patterns. Use when designing, implementing, refactoring, or reviewing the architecture of a...",
+    "tags": [
+      "skills",
+      "swift",
+      "ios",
+      "frontend",
+      "design",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 177,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swift-architecture-skill"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swift-concurrency-pro",
+    "registry_name": null,
+    "name": "Swift Concurrency Pro",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Reviews Swift code for concurrency correctness, modern API usage, and common async/await pitfalls. Use when reading, writing, or reviewing Swift concurrency code.",
+    "tags": [
+      "skills",
+      "swift",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 178,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swift-concurrency-pro"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swift-format-style",
+    "registry_name": null,
+    "name": "Swift Format Style",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Writes and reviews Swift FormatStyle code, replacing legacy Formatter subclasses and C-style String(format:) with modern .formatted() APIs. Use when formatting numbers, dates, durations, measurements, lists, names...",
+    "tags": [
+      "skills",
+      "swift",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 179,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swift-format-style"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swift-security-expert",
+    "registry_name": null,
+    "name": "Swift Security Expert",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when working with iOS/macOS Keychain Services (SecItem queries, kSecClass, OSStatus errors), biometric authentication (LAContext, Face ID, Touch ID), CryptoKit (AES-GCM, ChaChaPoly, ECDSA, ECDH, HPKE, ML-KEM)...",
+    "tags": [
+      "skills",
+      "swift",
+      "ios",
+      "security",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 180,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swift-security-expert"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swift-testing-pro",
+    "registry_name": null,
+    "name": "Swift Testing Pro",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Writes, reviews, and improves Swift Testing code using modern APIs and best practices. Use when reading, writing, or reviewing projects that use Swift Testing.",
+    "tags": [
+      "skills",
+      "swift",
+      "audit",
+      "backend",
+      "testing",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 181,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swift-testing-pro"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swiftdata-pro",
+    "registry_name": null,
+    "name": "SwiftData Pro",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Writes, reviews, and improves SwiftData code using modern APIs and best practices. Use when reading, writing, or reviewing projects that use SwiftData.",
+    "tags": [
+      "skills",
+      "swift",
+      "audit",
+      "backend",
+      "database",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 182,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swiftdata-pro"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swiftui-performance-audit",
+    "registry_name": null,
+    "name": "SwiftUI Performance Audit",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Audit and improve SwiftUI runtime performance from code review and architecture. Use for requests to diagnose slow rendering, janky scrolling, high CPU/memory usage, excessive view updates, or layout thrash in...",
+    "tags": [
+      "skills",
+      "swift",
+      "design",
+      "security",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 183,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swiftui-performance-audit"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swiftui-pro",
+    "registry_name": null,
+    "name": "SwiftUI Pro",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Comprehensively reviews SwiftUI code for best practices on modern APIs, maintainability, and performance. Use when reading, writing, or reviewing SwiftUI projects.",
+    "tags": [
+      "skills",
+      "swift",
+      "design",
+      "audit",
+      "backend",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 184,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swiftui-pro"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-swiftui-ui-patterns",
+    "registry_name": null,
+    "name": "SwiftUI UI Patterns",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Best practices and example-driven guidance for building SwiftUI views and components, including navigation hierarchies, custom view modifiers, and responsive layouts with stacks and grids. Use when creating or...",
+    "tags": [
+      "skills",
+      "swift",
+      "design",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 185,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "swiftui-ui-patterns"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-tokendiet-mcp",
+    "registry_name": null,
+    "name": "TokenDiet MCP",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Explore a codebase architecture without reading every file. Use when you need to understand a project's structure, find symbols, trace dependencies, inspect call graphs, or review diffs — save 70-95% tokens vs...",
+    "tags": [
+      "skills",
+      "audit",
+      "architecture",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/TokenDiet-MCP",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 186,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/TokenDiet-MCP",
+      "skill": "tokendiet-mcp"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-typescript-strict-guardian",
+    "registry_name": null,
+    "name": "Typescript Strict Guardian",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Use when writing, reviewing, or typing TypeScript code - enforces zero-any policy, discriminated unions, strict null checks, type inference, and runtime boundary validation",
+    "tags": [
+      "skills",
+      "audit",
+      "typescript",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 187,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "typescript-strict-guardian"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-unslop",
+    "registry_name": null,
+    "name": "Unslop",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Turns vibecoded, AI-looking UI into a designed interface with its own character. Finds a direction from the product itself, then fixes spacing, color, icons, copy, type, layout, details, visuals and motion in that...",
+    "tags": [
+      "skills",
+      "frontend",
+      "design",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": true,
+    "trend_rank": 188,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "unslop"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-using-git-worktrees",
+    "registry_name": null,
+    "name": "Using Git Worktrees",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when starting feature work that needs isolation from current workspace or before executing implementation plans - ensures an isolated workspace exists via native tools or git worktree fallback",
+    "tags": [
+      "skills",
+      "dev",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 189,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "using-git-worktrees"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-using-superpowers",
+    "registry_name": null,
+    "name": "Using Superpowers",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when starting any conversation - establishes how to find and use skills, requiring skill invocation before ANY response including clarifying questions",
+    "tags": [
+      "skills",
+      "design",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 190,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "using-superpowers"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-verification-before-completion",
+    "registry_name": null,
+    "name": "Verification Before Completion",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when about to claim work is complete, fixed, or passing, before committing or creating PRs - requires running verification commands and confirming output before making any success claims; evidence before...",
+    "tags": [
+      "skills",
+      "design",
+      "testing",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 191,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "verification-before-completion"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-widgets",
+    "registry_name": null,
+    "name": "Widgets",
+    "publisher": "Theorhd",
+    "category": "skills",
+    "description": "Writes and reviews SwiftUI WidgetKit code for Home Screen, Lock Screen, StandBy, and watch widgets - timeline providers and reload policies, StaticConfiguration / AppIntentConfiguration, user-configurable widgets...",
+    "tags": [
+      "skills",
+      "swift",
+      "design",
+      "audit",
+      "personal"
+    ],
+    "homepage": "https://github.com/Theorhd/skills",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 192,
+    "install": {
+      "type": "skill",
+      "repo": "Theorhd/skills",
+      "skill": "widgets"
+    },
+    "env_vars": [],
+    "headers": []
+  },
+  {
+    "id": "skill-writing-skills",
+    "registry_name": null,
+    "name": "Writing Skills",
+    "publisher": "obra",
+    "category": "skills",
+    "description": "Use when creating new skills, editing existing skills, or verifying skills work before deployment",
+    "tags": [
+      "skills",
+      "superpowers"
+    ],
+    "homepage": "https://github.com/obra/superpowers",
+    "version": null,
+    "source": "curated",
+    "featured": false,
+    "trend_rank": 193,
+    "install": {
+      "type": "skill",
+      "repo": "obra/superpowers",
+      "skill": "writing-skills"
     },
     "env_vars": [],
     "headers": []

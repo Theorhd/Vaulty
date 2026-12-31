@@ -159,8 +159,6 @@ fn emit_list_changed_notifications(
 /// enforcing profile policies, blind secret injection, DLP redaction, and hot-reload.
 pub struct McpHub {
     config: StdRwLock<Config>,
-    #[allow(dead_code)]
-    store: Arc<dyn SecretStore>,
     supervisor: Arc<UpstreamSupervisor>,
     approvals: Arc<ApprovalBroker>,
     secret_proxy: SecretProxyMiddleware,
@@ -274,7 +272,6 @@ impl McpHub {
 
         Self {
             config: StdRwLock::new(config),
-            store,
             supervisor,
             approvals,
             secret_proxy,
@@ -704,6 +701,7 @@ impl McpHub {
             return Self::handle_virtual_list_secrets(
                 &cfg,
                 &view.profile,
+                &view.servers,
                 call_params.arguments.as_ref(),
             );
         }
@@ -852,6 +850,7 @@ impl McpHub {
     fn handle_virtual_list_secrets(
         cfg: &Config,
         profile: &ProfileConfig,
+        exposed_servers: &[String],
         arguments: Option<&Value>,
     ) -> Result<Value, McpError> {
         if !profile.expose_user_secrets {
@@ -881,7 +880,17 @@ impl McpHub {
         let entries: Vec<Value> = cfg
             .user_secrets
             .iter()
-            .filter(|(_, policy)| tag_filter.is_none_or(|tag| policy.tags.iter().any(|t| t == tag)))
+            .filter(|(_, policy)| {
+                let server_visible = policy.allowed_tools.iter().any(|rule| {
+                    let Some((srv_pat, _)) = rule.split_once(':') else {
+                        return false;
+                    };
+                    exposed_servers
+                        .iter()
+                        .any(|srv| vaulty_core::policy::glob_match(srv_pat, srv))
+                });
+                server_visible && tag_filter.is_none_or(|tag| policy.tags.iter().any(|t| t == tag))
+            })
             .map(|(key, policy)| {
                 json!({
                     "key": key,

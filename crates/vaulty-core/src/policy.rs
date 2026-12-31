@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolFilter {
     #[serde(default)]
     pub allow: Vec<String>,
@@ -24,17 +25,29 @@ impl ToolFilter {
 /// Glob matching supporting `*` (0+ chars) and `?` (1 char) in O(N*M) worst case without recursion.
 #[must_use]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice<T: PartialEq + Copy>(p: &[T], t: &[T]) -> bool
+where
+    u8: Into<T>,
+{
+    let star: T = b'*'.into();
+    let qmark: T = b'?'.into();
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == qmark || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
@@ -47,7 +60,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
 

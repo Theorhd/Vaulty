@@ -94,7 +94,12 @@ impl NpmRunner for SystemNpmRunner {
             .arg("--prefix")
             .arg(prefix_dir)
             .arg("--no-audit")
-            .arg("--no-fund")
+            .arg("--no-fund");
+        // Lifecycle scripts of third-party packages are disabled by default.
+        if std::env::var_os("VAULTY_NPM_ALLOW_SCRIPTS").is_none() {
+            cmd.arg("--ignore-scripts");
+        }
+        cmd.arg("--")
             .arg(package_spec)
             .current_dir(prefix_dir)
             .env("PATH", &enriched_path)
@@ -280,6 +285,22 @@ fn validate_package_spec(spec: &str) -> Result<(), String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_whitespace) {
         return Err(format!("invalid npm package specification '{spec}'"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "invalid npm package specification '{spec}': must not start with '-'"
+        ));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '&' | '|' | '%' | '^' | '!' | '<' | '>' | '"' | '\'' | '`' | '$' | ';' | '(' | ')'
+            )
+    }) {
+        return Err(format!(
+            "invalid npm package specification '{spec}': contains forbidden characters"
+        ));
     }
     if trimmed == "."
         || trimmed == ".."

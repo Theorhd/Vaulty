@@ -19,7 +19,7 @@ use crate::state_store::StateStore;
 use crate::tunnel::{validate_https_public_url, TunnelDriver, TunnelHandle};
 
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 const TUNNEL_EVENTS_CAPACITY: usize = 32;
 const TUNNEL_STABLE_UPTIME: Duration = Duration::from_secs(30);
 const TUNNEL_BACKOFF_SCHEDULE: &[Duration] = &[

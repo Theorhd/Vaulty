@@ -31,12 +31,14 @@ pub enum HubCategory {
     Memory,
     Design,
     Docs,
+    Skills,
     Other,
 }
 
 impl HubCategory {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Dev,
+        Self::Skills,
         Self::Search,
         Self::Browser,
         Self::Database,
@@ -62,6 +64,7 @@ impl HubCategory {
             Self::Memory => "memory",
             Self::Design => "design",
             Self::Docs => "docs",
+            Self::Skills => "skills",
             Self::Other => "other",
         }
     }
@@ -79,6 +82,7 @@ impl HubCategory {
             Self::Memory => "Memory",
             Self::Design => "Design",
             Self::Docs => "Docs",
+            Self::Skills => "Skills",
             Self::Other => "Other",
         }
     }
@@ -96,6 +100,7 @@ impl HubCategory {
             "memory" => Some(Self::Memory),
             "design" => Some(Self::Design),
             "docs" | "documentation" => Some(Self::Docs),
+            "skills" | "skill" => Some(Self::Skills),
             "other" => Some(Self::Other),
             _ => None,
         }
@@ -142,6 +147,11 @@ pub enum HubInstallSpec {
     RemoteSse {
         url: String,
     },
+    Skill {
+        repo: String,
+        #[serde(default)]
+        skill: Option<String>,
+    },
 }
 
 impl HubInstallSpec {
@@ -152,7 +162,13 @@ impl HubInstallSpec {
             Self::Command { .. } => "cmd",
             Self::RemoteHttp { .. } => "http",
             Self::RemoteSse { .. } => "sse",
+            Self::Skill { .. } => "skill",
         }
+    }
+
+    #[must_use]
+    pub const fn is_skill(&self) -> bool {
+        matches!(self, Self::Skill { .. })
     }
 
     /// Converts this spec into an initial [`ServerConfig`] (before local npm installation).
@@ -211,6 +227,31 @@ impl HubInstallSpec {
                 idle_timeout_secs: 300,
                 managed_npm: None,
             },
+            Self::Skill { repo, skill } => {
+                let mut args = vec![
+                    "-y".to_string(),
+                    "skills".to_string(),
+                    "add".to_string(),
+                    repo.clone(),
+                ];
+                if let Some(s) = skill.as_deref().filter(|s| !s.trim().is_empty()) {
+                    args.push("--skill".to_string());
+                    args.push(s.to_string());
+                }
+                args.push("-y".to_string());
+                ServerConfig {
+                    enabled,
+                    transport: TransportKind::Stdio,
+                    command: Some("npx".to_string()),
+                    args,
+                    env: BTreeMap::new(),
+                    url: None,
+                    headers: BTreeMap::new(),
+                    lifecycle: LifecycleMode::Shared,
+                    idle_timeout_secs: 300,
+                    managed_npm: None,
+                }
+            }
         }
     }
 }
@@ -341,10 +382,47 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Loads the built-in curated Top Trends catalog embedded in the binary.
+/// Loads the built-in curated Top Trends catalog embedded in the binary (parsed once).
 #[must_use]
 pub fn load_curated_catalog() -> Vec<HubEntry> {
-    serde_json::from_str(CURATED_CATALOG_JSON).unwrap_or_default()
+    static CURATED: std::sync::OnceLock<Vec<HubEntry>> = std::sync::OnceLock::new();
+    CURATED
+        .get_or_init(|| serde_json::from_str(CURATED_CATALOG_JSON).unwrap_or_default())
+        .clone()
+}
+
+/// Returns `true` if `id` is a conservative npm / PyPI package identifier
+/// (optionally scoped and/or versioned) that cannot be mistaken for a CLI flag
+/// or contain shell metacharacters.
+#[must_use]
+pub fn is_safe_package_identifier(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty()
+        && id.len() <= 214
+        && !id.starts_with('-')
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '.' | '_' | '-' | '~' | '+')
+        })
+}
+
+/// Returns `true` if `repo` looks like `owner/repo` (GitHub-style) with safe characters only.
+#[must_use]
+pub fn is_safe_skill_repo(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && !s.starts_with('-')
+            && !s.starts_with('.')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    ok(owner) && ok(name)
 }
 
 /// Merges curated entries with cached/live registry entries (curated metadata wins on match).
@@ -639,83 +717,83 @@ pub fn parse_registry_response(raw_json: &str) -> anyhow::Result<(Vec<HubEntry>,
 }
 
 fn normalize_registry_server(srv: RegistryServer) -> Option<HubEntry> {
-    let (install, env_vars, headers, pkg_version) =
-        if let Some(pkg) = srv.packages.iter().find(|p| {
-            p.registry_type.eq_ignore_ascii_case("npm") && !p.identifier.trim().is_empty()
+    let (install, env_vars, headers, pkg_version) = if let Some(pkg) =
+        srv.packages.iter().find(|p| {
+            p.registry_type.eq_ignore_ascii_case("npm") && is_safe_package_identifier(&p.identifier)
         }) {
-            let envs = pkg
-                .environment_variables
-                .iter()
-                .map(|e| HubEnvVar {
-                    name: e.name.clone(),
-                    description: e.description.clone().unwrap_or_default(),
-                    required: e.is_required,
-                    is_secret: e.is_secret,
-                    default_value: e.default.clone(),
-                    secret_key_hint: None,
-                })
-                .collect();
-            (
-                HubInstallSpec::Npm {
-                    package: pkg.identifier.clone(),
-                    args: Vec::new(),
-                },
-                envs,
-                Vec::new(),
-                pkg.version.clone(),
-            )
-        } else if let Some(pkg) = srv.packages.iter().find(|p| {
-            p.registry_type.eq_ignore_ascii_case("pypi") && !p.identifier.trim().is_empty()
-        }) {
-            let envs = pkg
-                .environment_variables
-                .iter()
-                .map(|e| HubEnvVar {
-                    name: e.name.clone(),
-                    description: e.description.clone().unwrap_or_default(),
-                    required: e.is_required,
-                    is_secret: e.is_secret,
-                    default_value: e.default.clone(),
-                    secret_key_hint: None,
-                })
-                .collect();
-            (
-                HubInstallSpec::Command {
-                    command: "uvx".to_string(),
-                    args: vec![pkg.identifier.clone()],
-                },
-                envs,
-                Vec::new(),
-                pkg.version.clone(),
-            )
+        let envs = pkg
+            .environment_variables
+            .iter()
+            .map(|e| HubEnvVar {
+                name: e.name.clone(),
+                description: e.description.clone().unwrap_or_default(),
+                required: e.is_required,
+                is_secret: e.is_secret,
+                default_value: e.default.clone(),
+                secret_key_hint: None,
+            })
+            .collect();
+        (
+            HubInstallSpec::Npm {
+                package: pkg.identifier.clone(),
+                args: Vec::new(),
+            },
+            envs,
+            Vec::new(),
+            pkg.version.clone(),
+        )
+    } else if let Some(pkg) = srv.packages.iter().find(|p| {
+        p.registry_type.eq_ignore_ascii_case("pypi") && is_safe_package_identifier(&p.identifier)
+    }) {
+        let envs = pkg
+            .environment_variables
+            .iter()
+            .map(|e| HubEnvVar {
+                name: e.name.clone(),
+                description: e.description.clone().unwrap_or_default(),
+                required: e.is_required,
+                is_secret: e.is_secret,
+                default_value: e.default.clone(),
+                secret_key_hint: None,
+            })
+            .collect();
+        (
+            HubInstallSpec::Command {
+                command: "uvx".to_string(),
+                args: vec![pkg.identifier.clone()],
+            },
+            envs,
+            Vec::new(),
+            pkg.version.clone(),
+        )
+    } else {
+        let remote = srv.remotes.iter().find(|r| {
+            let url = r.url.trim();
+            url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        })?;
+        let is_sse = remote.remote_type.eq_ignore_ascii_case("sse");
+        let spec = if is_sse {
+            HubInstallSpec::RemoteSse {
+                url: remote.url.clone(),
+            }
         } else {
-            let remote = srv.remotes.iter().find(|r| {
-                let url = r.url.trim();
-                url.starts_with("http://") || url.starts_with("https://")
-            })?;
-            let is_sse = remote.remote_type.eq_ignore_ascii_case("sse");
-            let spec = if is_sse {
-                HubInstallSpec::RemoteSse {
-                    url: remote.url.clone(),
-                }
-            } else {
-                HubInstallSpec::RemoteHttp {
-                    url: remote.url.clone(),
-                }
-            };
-            let hdrs = remote
-                .headers
-                .iter()
-                .map(|h| HubHeader {
-                    name: h.name.clone(),
-                    description: h.description.clone().unwrap_or_default(),
-                    required: h.is_required,
-                    is_secret: h.is_secret,
-                    secret_key_hint: None,
-                })
-                .collect();
-            (spec, Vec::new(), hdrs, None)
+            HubInstallSpec::RemoteHttp {
+                url: remote.url.clone(),
+            }
         };
+        let hdrs = remote
+            .headers
+            .iter()
+            .map(|h| HubHeader {
+                name: h.name.clone(),
+                description: h.description.clone().unwrap_or_default(),
+                required: h.is_required,
+                is_secret: h.is_secret,
+                secret_key_hint: None,
+            })
+            .collect();
+        (spec, Vec::new(), hdrs, None)
+    };
 
     let publisher = srv.name.split('/').next().unwrap_or("registry").to_string();
     let display_name = srv
@@ -751,6 +829,13 @@ fn normalize_registry_server(srv: RegistryServer) -> Option<HubEntry> {
 pub async fn fetch_registry_entries(search: Option<&str>) -> anyhow::Result<Vec<HubEntry>> {
     let client = reqwest::Client::builder()
         .timeout(REGISTRY_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() == "https" && attempt.previous().len() < 3 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .user_agent(concat!("vaulty/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to build HTTP client for MCP registry")?;
@@ -776,10 +861,20 @@ pub async fn fetch_registry_entries(search: Option<&str>) -> anyhow::Result<Vec<
         if !resp.status().is_success() {
             bail!("MCP registry returned HTTP {}", resp.status());
         }
-        let body = resp
-            .text()
+        const MAX_REGISTRY_BODY: usize = 4 * 1024 * 1024;
+        let mut resp = resp;
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .context("failed to read MCP registry response body")?;
+            .context("failed to read MCP registry response body")?
+        {
+            if buf.len() + chunk.len() > MAX_REGISTRY_BODY {
+                bail!("MCP registry response exceeds {MAX_REGISTRY_BODY} bytes");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(buf).context("MCP registry response is not valid UTF-8")?;
         let (entries, next_cursor) = parse_registry_response(&body)?;
         let count = entries.len();
         all_entries.extend(entries);
@@ -820,24 +915,39 @@ mod tests {
         assert!(entries.len() >= 20, "expected rich curated catalog");
 
         let mut ids = HashSet::new();
+        let mut skills_count = 0usize;
         for entry in &entries {
             assert!(
                 ids.insert(entry.id.clone()),
                 "duplicate hub id: {}",
                 entry.id
             );
-            let mut cfg = Config::default();
-            cfg.servers
-                .insert(entry.id.clone(), entry.install.to_server_config(true));
-            assert!(
-                cfg.validate().is_ok(),
-                "curated entry '{}' produced invalid ServerConfig: {:?}",
-                entry.id,
-                cfg.validate()
-            );
+            if let HubInstallSpec::Skill { ref repo, .. } = entry.install {
+                skills_count += 1;
+                assert!(
+                    !repo.trim().is_empty() && repo.contains('/'),
+                    "curated skill '{}' has invalid repo '{}'",
+                    entry.id,
+                    repo
+                );
+            } else {
+                let mut cfg = Config::default();
+                cfg.servers
+                    .insert(entry.id.clone(), entry.install.to_server_config(true));
+                assert!(
+                    cfg.validate().is_ok(),
+                    "curated entry '{}' produced invalid ServerConfig: {:?}",
+                    entry.id,
+                    cfg.validate()
+                );
+            }
             assert!(!entry.name.trim().is_empty());
             assert!(!entry.description.trim().is_empty());
         }
+        assert!(
+            skills_count >= 10,
+            "expected curated skills category entries"
+        );
     }
 
     #[test]

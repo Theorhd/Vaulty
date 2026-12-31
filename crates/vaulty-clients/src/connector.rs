@@ -69,7 +69,7 @@ impl fmt::Debug for ConnectPlan {
         f.debug_struct("ConnectPlan")
             .field("client_id", &self.client_id)
             .field("config_path", &self.config_path)
-            .field("diff_preview", &self.diff_preview)
+            .field("diff_preview_len", &self.diff_preview.len())
             .field("patched_contents_len", &self.patched_contents.len())
             .field("managed_entries", &self.managed_entries)
             .field(

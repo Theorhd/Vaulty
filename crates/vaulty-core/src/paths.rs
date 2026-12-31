@@ -260,15 +260,25 @@ pub fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     })?;
 
     let lock_path = parent.join(format!(".{file_name}.lock"));
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::PathResolution(format!(
+                "refusing symlink lock file: {}",
+                lock_path.display()
+            )));
+        }
+    }
     let lock_file = open_secure_lock(&lock_path)?;
     lock_file.lock().map_err(|source| CoreError::Io {
         path: lock_path.clone(),
         source,
     })?;
 
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<(), CoreError> {
-        let mut tmp = open_secure_write(&tmp_path)?;
+        let mut tmp = open_secure_write_new(&tmp_path)?;
         tmp.write_all(bytes).map_err(|source| CoreError::Io {
             path: tmp_path.clone(),
             source,
@@ -282,6 +292,10 @@ pub fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
             path: path.to_path_buf(),
             source,
         })?;
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     })();
 
@@ -294,16 +308,20 @@ pub fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 }
 
 fn open_secure_lock(path: &Path) -> Result<File, CoreError> {
-    open_secure(path, false)
+    open_secure(path, false, false)
 }
 
-fn open_secure_write(path: &Path) -> Result<File, CoreError> {
-    open_secure(path, true)
+fn open_secure_write_new(path: &Path) -> Result<File, CoreError> {
+    open_secure(path, false, true)
 }
 
-fn open_secure(path: &Path, truncate: bool) -> Result<File, CoreError> {
+fn open_secure(path: &Path, truncate: bool, create_new: bool) -> Result<File, CoreError> {
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(truncate);
+    if create_new {
+        opts.create_new(true).write(true);
+    } else {
+        opts.create(true).write(true).truncate(truncate);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

@@ -76,6 +76,22 @@ pub fn upsert_managed_section(
     content: &str,
     path: &Path,
 ) -> Result<String, AssetError> {
+    if !vaulty_core::config::is_valid_asset_id(asset_id) {
+        return Err(AssetError::InvalidAssetId(asset_id.to_string()));
+    }
+    if sha256.is_empty() || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AssetError::InvalidInput(
+            "managed section sha256 must be hexadecimal".into(),
+        ));
+    }
+    if content.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("<!-- vaulty:managed ") || t.starts_with("<!-- /vaulty:managed ")
+    }) {
+        return Err(AssetError::InvalidInput(
+            "content must not contain vaulty managed-section markers".into(),
+        ));
+    }
     let block = render_block(asset_id, sha256, content);
     if existing.trim().is_empty() {
         return Ok(format!("{block}\n"));
@@ -166,7 +182,7 @@ mod tests {
         let base = "# My Manual Instructions\n\nKeep code clean.\n";
 
         let with_one =
-            upsert_managed_section(base, "rust-rules", "sha1", "Use cargo clippy.\n", p).unwrap();
+            upsert_managed_section(base, "rust-rules", "a1", "Use cargo clippy.\n", p).unwrap();
         assert!(with_one.contains("# My Manual Instructions"));
         assert_eq!(
             extract_managed_section(&with_one, "rust-rules", p)
@@ -176,7 +192,7 @@ mod tests {
         );
 
         let with_two =
-            upsert_managed_section(&with_one, "git-rules", "sha2", "Conventional commits.\n", p)
+            upsert_managed_section(&with_one, "git-rules", "b2", "Conventional commits.\n", p)
                 .unwrap();
         assert_eq!(
             extract_managed_section(&with_two, "rust-rules", p)
@@ -195,7 +211,7 @@ mod tests {
         let updated = upsert_managed_section(
             &with_two,
             "rust-rules",
-            "sha1b",
+            "a1b",
             "Use cargo clippy --all-targets.\n",
             p,
         )
@@ -224,7 +240,7 @@ mod tests {
         assert!(after_rm1.contains("Conventional commits."));
 
         // Removing the sole section from a managed-only file yields None
-        let solo = upsert_managed_section("", "only", "sha", "Hello\n", p).unwrap();
+        let solo = upsert_managed_section("", "only", "ab", "Hello\n", p).unwrap();
         assert!(remove_managed_section(&solo, "only", p).unwrap().is_none());
     }
 
