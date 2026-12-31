@@ -49,7 +49,7 @@ Vaulty is organized as a 6-crate Cargo workspace with an acyclic dependency grap
 
 ### One-line installer (recommended — verifies SHA-256)
 
-**macOS / Linux** (installs to `~/.local/bin`, override with `VAULTY_INSTALL_DIR`, pin version with `VAULTY_VERSION=v0.2.0`):
+**macOS / Linux** (installs to `~/.local/bin`, override with `VAULTY_INSTALL_DIR`, pin version with `VAULTY_VERSION=v0.2.1`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Theorhd/Vaulty/main/install.sh | sh
